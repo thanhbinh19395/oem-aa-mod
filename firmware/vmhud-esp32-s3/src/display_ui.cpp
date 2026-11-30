@@ -63,6 +63,20 @@ void displayInit() {
   displayUpdate(initSt, true);
 }
 
+static const char *shortSignLabel(uint8_t code) {
+  switch (code) {
+    case 0x10: return "CAM VUOT";
+    case 0x11: return "HET CV";
+    case 0x12: return "KDC IN";
+    case 0x13: return "KDC OUT";
+    case 0x14: return "CAM DO";
+    case 0x15: return "TRAM THU";
+    case 0x16: return "DUONG SAT";
+    case 0x17: return "HAM";
+    default:   return nullptr;
+  }
+}
+
 void displayUpdate(const DisplayState &st, bool force) {
   if (!g_ready) {
     return;
@@ -73,107 +87,152 @@ void displayUpdate(const DisplayState &st, bool force) {
     g_tft.fillScreen(TFT_BLACK);
   }
 
-  // --- Top Bar (Y: 2..24) ---
-  g_tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  g_tft.drawString("VM-HUD", 4, 4, 2);
+  // --- Top Bar (Y: 2..22) ---
+  const char *modeLabel = !st.bleConnected ? "ADV" : (st.h50Mode ? "H50" : "H1");
+  const uint16_t modeColor = !st.bleConnected ? TFT_ORANGE : (st.h50Mode ? TFT_CYAN : TFT_YELLOW);
+  g_tft.setTextColor(modeColor, TFT_BLACK);
+  g_tft.setTextPadding(48);
+  g_tft.drawString(modeLabel, 4, 4, 2);
 
-  const uint16_t cmuDot = st.cmuConnected ? TFT_GREEN : TFT_RED;
-  g_tft.fillCircle(78, 12, 5, cmuDot);
-
+  g_tft.fillCircle(58, 12, 4, st.cmuConnected ? TFT_GREEN : TFT_RED);
   g_tft.setTextColor(st.cmuConnected ? TFT_GREEN : TFT_RED, TFT_BLACK);
-  g_tft.setTextPadding(75);
-  g_tft.drawString(st.cmuConnected ? "CMU: OK" : "CMU: NO", 88, 4, 2);
+  g_tft.setTextPadding(54);
+  g_tft.drawString(st.cmuConnected ? "CMU:OK" : "CMU:NO", 66, 4, 2);
 
-  const uint16_t bleDot = st.bleConnected ? TFT_GREEN : TFT_RED;
-  g_tft.fillCircle(175, 12, 5, bleDot);
-
+  g_tft.fillCircle(128, 12, 4, st.bleConnected ? TFT_GREEN : TFT_ORANGE);
   g_tft.setTextColor(st.bleConnected ? TFT_GREEN : TFT_ORANGE, TFT_BLACK);
-  g_tft.setTextPadding(85);
-  g_tft.drawString(st.bleConnected ? "BLE: OK" : "BLE: ADV", 185, 4, 2);
+  g_tft.setTextPadding(56);
+  g_tft.drawString(st.bleConnected ? "BLE:OK" : "BLE:--", 136, 4, 2);
 
-  g_tft.setTextColor(st.hudInfoOk ? TFT_CYAN : TFT_DARKGREY, TFT_BLACK);
-  g_tft.setTextPadding(38);
-  g_tft.drawString(st.hudInfoOk ? "H50" : "---", 280, 4, 2);
+  g_tft.fillCircle(200, 12, 4, st.cphConnected ? TFT_CYAN : TFT_DARKGREY);
+  g_tft.setTextColor(st.cphConnected ? TFT_CYAN : TFT_DARKGREY, TFT_BLACK);
+  g_tft.setTextPadding(56);
+  g_tft.drawString(st.cphConnected ? "CPH:OK" : "CPH:--", 208, 4, 2);
 
-  // --- Speed Limit Section (Y: 28..90, Left) ---
+  g_tft.setTextColor(st.hudInfoOk ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
+  g_tft.setTextPadding(48);
+  g_tft.drawString(st.hudInfoOk ? "READY" : "WAIT", 268, 4, 2);
+
+  // --- Speed Limit Section (Y: 26..92, Left) ---
   g_tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  g_tft.drawString("GIOI HAN", 4, 28, 2);
+  g_tft.drawString("GIOI HAN", 4, 26, 2);
 
-  g_tft.setTextPadding(90);
+  g_tft.setTextPadding(92);
   if (st.postedLimit >= 5 && st.postedLimit <= 200) {
-    g_tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-    g_tft.drawNumber(st.postedLimit, 4, 46, 7);
+    g_tft.setTextColor(st.overspeed ? TFT_RED : TFT_ORANGE, TFT_BLACK);
+    g_tft.drawNumber(st.postedLimit, 4, 44, 7);
     g_tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-    g_tft.drawString("km/h", 100, 70, 2);
+    g_tft.setTextPadding(42);
+    g_tft.drawString("km/h", 102, 72, 2);
   } else {
     g_tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-    g_tft.drawString("--", 4, 46, 7);
-    g_tft.setTextPadding(40);
-    g_tft.drawString("    ", 100, 70, 2);
+    g_tft.drawString("--", 4, 44, 7);
+    g_tft.setTextPadding(42);
+    g_tft.drawString("    ", 102, 72, 2);
   }
 
-  // --- Camera / GPS Speed Section (Y: 28..90, Right) ---
-  g_tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  g_tft.drawString("CAMERA", 160, 28, 2);
-
-  g_tft.setTextPadding(140);
-  if (st.camDist > 0 && st.camDist < 60000) {
+  // --- Right Panel (Y: 26..92): NEXT speed limit, SIGN, GPS + NAV ---
+  g_tft.setTextPadding(164);
+  if (st.nextLimit >= 5 && st.nextLimit <= 200) {
     g_tft.setTextColor(TFT_YELLOW, TFT_BLACK);
-    char cStr[24];
-    snprintf(cStr, sizeof(cStr), "Dist: %um", (unsigned)st.camDist);
-    g_tft.drawString(cStr, 160, 48, 4);
+    char nxtStr[28];
+    if (st.nextDist > 0) {
+      snprintf(nxtStr, sizeof(nxtStr), "NEXT:%u (%um)", (unsigned)st.nextLimit, (unsigned)st.nextDist);
+    } else {
+      snprintf(nxtStr, sizeof(nxtStr), "NEXT:%u km/h", (unsigned)st.nextLimit);
+    }
+    g_tft.drawString(nxtStr, 152, 26, 4);
   } else {
     g_tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-    g_tft.drawString("Dist: --", 160, 48, 4);
+    g_tft.drawString("NEXT: --", 152, 26, 4);
   }
 
-  g_tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  g_tft.setTextPadding(150);
-  char spdStr[24];
-  snprintf(spdStr, sizeof(spdStr), "GPS: %u km/h", (unsigned)st.currentSpeed);
-  g_tft.drawString(spdStr, 160, 74, 2);
+  g_tft.setTextPadding(164);
+  if (st.activeSignCode != 0) {
+    g_tft.setTextColor(TFT_MAGENTA, TFT_BLACK);
+    const char *lbl = shortSignLabel(st.activeSignCode);
+    char sgnStr[32];
+    if (lbl && st.activeSignDist > 0) {
+      snprintf(sgnStr, sizeof(sgnStr), "SIGN:%s %um", lbl, (unsigned)st.activeSignDist);
+    } else if (lbl) {
+      snprintf(sgnStr, sizeof(sgnStr), "SIGN:%s", lbl);
+    } else {
+      snprintf(sgnStr, sizeof(sgnStr), "SIGN:0x%02X %um", (unsigned)st.activeSignCode, (unsigned)st.activeSignDist);
+    }
+    g_tft.drawString(sgnStr, 152, 54, 2);
+  } else if (st.navIcon != 0) {
+    g_tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    char navStr[32];
+    snprintf(navStr, sizeof(navStr), "NAV: i%u (%lum)", (unsigned)st.navIcon, (unsigned long)st.navDist);
+    g_tft.drawString(navStr, 152, 54, 2);
+  } else {
+    g_tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    g_tft.drawString("SIGN: --", 152, 54, 2);
+  }
 
-  // --- Road Name (Y: 96..114) ---
+  g_tft.setTextColor(st.overspeed ? TFT_RED : TFT_WHITE, TFT_BLACK);
+  g_tft.setTextPadding(164);
+  char spdStr[32];
+  snprintf(spdStr, sizeof(spdStr), "GPS: %u km/h%s",
+           (unsigned)st.currentSpeed, st.overspeed ? " !" : "");
+  g_tft.drawString(spdStr, 152, 74, 2);
+
+  // --- Road Name (Y: 96..112) ---
   g_tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  g_tft.setTextPadding(310);
+  g_tft.setTextPadding(312);
   char roadLine[48];
   if (st.currentRoad.length() > 0) {
-    if (st.currentRoad.length() > 24) {
-      snprintf(roadLine, sizeof(roadLine), "Duong: %.24s...", st.currentRoad.c_str());
+    if (st.currentRoad.length() > 28) {
+      snprintf(roadLine, sizeof(roadLine), "Duong: %.28s...", st.currentRoad.c_str());
     } else {
       snprintf(roadLine, sizeof(roadLine), "Duong: %s", st.currentRoad.c_str());
     }
   } else {
     snprintf(roadLine, sizeof(roadLine), "Duong: --");
   }
-  g_tft.drawString(roadLine, 4, 98, 2);
+  g_tft.drawString(roadLine, 4, 96, 2);
 
-  // --- Divider (Y: 118) ---
-  g_tft.drawFastHLine(0, 118, 320, TFT_DARKGREY);
+  // --- Divider (Y: 115) ---
+  g_tft.drawFastHLine(0, 115, 320, TFT_DARKGREY);
 
-  // --- CMU Sync & Diagnostics (Y: 122..168) ---
-  g_tft.setTextPadding(310);
+  // --- H50 Debug Line (Y: 119..135) ---
+  g_tft.setTextColor(TFT_GREENYELLOW, TFT_BLACK);
+  g_tft.setTextPadding(312);
+  char h50Line[64];
+  snprintf(h50Line, sizeof(h50Line), "H50 #%lu cmd:0x%02X(%uB) HS:%c%c%c",
+           (unsigned long)st.h50PktCount,
+           (unsigned)st.h50LastCmd,
+           (unsigned)st.h50LastLen,
+           (st.h50HsMask & 1u) ? 'S' : '.',   // 0xFB Serial
+           (st.h50HsMask & 2u) ? 'V' : '.',   // 0xFC Version
+           (st.h50HsMask & 4u) ? 'O' : '.');  // 0x24 OBD
+  g_tft.drawString(h50Line, 4, 119, 2);
+
+  // --- CMU Sync Line (Y: 136..151) ---
+  g_tft.setTextPadding(312);
   if (!st.cmuConnected) {
     g_tft.setTextColor(TFT_RED, TFT_BLACK);
-    g_tft.drawString("CMU SPLIM: CHUA KET NOI (DISCONNECTED)", 4, 122, 2);
+    g_tft.drawString("CMU: NO CONN | VIETMAP-HUD-H50", 4, 136, 2);
   } else if (st.lastEmittedLimit >= 5 && st.lastEmittedLimit <= 200) {
     g_tft.setTextColor(TFT_GREEN, TFT_BLACK);
     char cmuLine[64];
-    snprintf(cmuLine, sizeof(cmuLine), "CMU SPLIM: CONNECTED | SPLIM %u (#%u)", (unsigned)st.lastEmittedLimit, (unsigned)st.splimTxCount);
-    g_tft.drawString(cmuLine, 4, 122, 2);
+    snprintf(cmuLine, sizeof(cmuLine), "CMU: OK | SPLIM %u (#%lu)",
+             (unsigned)st.lastEmittedLimit, (unsigned long)st.splimTxCount);
+    g_tft.drawString(cmuLine, 4, 136, 2);
   } else {
     g_tft.setTextColor(TFT_CYAN, TFT_BLACK);
-    g_tft.drawString("CMU SPLIM: CONNECTED (Waiting data...)", 4, 122, 2);
+    g_tft.drawString("CMU: OK (Waiting SPLIM...)", 4, 136, 2);
   }
 
+  // --- Packet Counters & Uptime (Y: 153..169) ---
   g_tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  g_tft.setTextPadding(310);
+  g_tft.setTextPadding(312);
   char diagLine[64];
   uint32_t sec = st.uptimeSec;
-  snprintf(diagLine, sizeof(diagLine), "PKTS: C:%u N:%u H:%u | UP: %02u:%02u:%02u",
-           (unsigned)st.camPktCount, (unsigned)st.navPktCount, (unsigned)st.hbPktCount,
+  snprintf(diagLine, sizeof(diagLine), "C:%lu N:%lu H:%lu | UP %02u:%02u:%02u",
+           (unsigned long)st.camPktCount, (unsigned long)st.navPktCount, (unsigned long)st.hbPktCount,
            (unsigned)(sec / 3600), (unsigned)((sec % 3600) / 60), (unsigned)(sec % 60));
-  g_tft.drawString(diagLine, 4, 142, 2);
+  g_tft.drawString(diagLine, 4, 153, 2);
 }
 
 #elif defined(VMHUD_HAS_OLED)

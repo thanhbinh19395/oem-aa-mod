@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "hud_codec.h"
+#include "h50_codec.h"
 #include "arrow_classifier.h"
 #include "speed_sign_classifier.h"
 #include "traffic_sign_classifier.h"
@@ -646,6 +647,155 @@ int main()
         CHECK(b.update(cmuDropped, tWrapStart + 300u, kB) == kYellow, "wraparound: still ON across 0x0000002C");
         CHECK(b.update(cmuDropped, tWrapStart + 400u, kB) == kOff, "wraparound: OFF at +400ms past rollover");
         CHECK(b.update(cmuDropped, tWrapStart + 1200u, kB) == kYellow, "wraparound: next cycle ON at +1200ms");
+    }
+
+    // -------------------------------------------------------------------------
+    // H50 BLE protocol codec (GATT FFFF / 9ABC / 1234)
+    // -------------------------------------------------------------------------
+    printf("\n[H50] VietMap Live H50 AES-CBC framing & telemetry tests\n");
+    {
+        // Reversible block-CBC mock (XOR with key + CBC chaining with iv) to exercise
+        // 16-byte block alignment, IV chaining, and fragmented H50Receiver reassembly.
+        auto mockAesCbc = [](bool encrypt, const uint8_t key[16], const uint8_t iv[16],
+                             const uint8_t *in, uint8_t *out, size_t len) -> bool {
+            if (!key || !iv || !in || !out || len == 0 || (len % 16u) != 0) return false;
+            uint8_t chain[16];
+            memcpy(chain, iv, 16);
+            for (size_t off = 0; off < len; off += 16) {
+                uint8_t blk[16];
+                memcpy(blk, in + off, 16);
+                if (encrypt) {
+                    for (size_t i = 0; i < 16; ++i) out[off + i] = blk[i] ^ chain[i] ^ key[i];
+                    memcpy(chain, out + off, 16);
+                } else {
+                    for (size_t i = 0; i < 16; ++i) out[off + i] = blk[i] ^ chain[i] ^ key[i];
+                    memcpy(chain, blk, 16);
+                }
+            }
+            return true;
+        };
+
+        // 1) Verify key & IV constants match VietMap Live 3.3.2
+        CHECK(memcmp(vmhud::kH50AesKey, "Walkiz52832iLock", 16) == 0, "H50 AES key matches Walkiz52832iLock");
+        CHECK(memcmp(vmhud::kH50AesIv,  "1234567890ABCDEF", 16) == 0, "H50 AES IV matches 1234567890ABCDEF");
+
+        // 2) Handshake RX reply framing (rxEndIdxMode=true sets [6..7] = 9 + payloadLen)
+        const char *seri = "VMS3SM000001";
+        uint8_t enc[vmhud::kH50MaxFrameBytes];
+        const size_t encLen = vmhud::h50BuildEncryptedFrame(
+            vmhud::kH50CmdQuerySerial, reinterpret_cast<const uint8_t *>(seri), strlen(seri),
+            0x6789ABCDu, enc, sizeof(enc), mockAesCbc, /*rxEndIdxMode=*/true);
+        CHECK_EQ_U(encLen, 32, "H50 querySeri reply padded to 32 bytes (12+11=23 -> 32)");
+
+        uint8_t dec[vmhud::kH50MaxFrameBytes];
+        vmhud::H50Frame rf;
+        CHECK(vmhud::h50DecryptAndParse(enc, encLen, mockAesCbc, dec, sizeof(dec), rf),
+              "H50 querySeri reply decrypts & parses cleanly");
+        CHECK_EQ_U(rf.command, vmhud::kH50CmdQuerySerial, "H50 reply cmd == 0xFB");
+        CHECK_EQ_U(rf.wireLength, 9u + strlen(seri), "H50 reply [6..7] == 9 + payloadLen");
+        CHECK(rf.payloadSize == strlen(seri) && memcmp(rf.payload, seri, strlen(seri)) == 0,
+              "H50 reply payload matches serial verbatim");
+
+        // 3) speedLimitAndStick (cmd=0x02) + fragmented BLE write reassembly
+        const char *road = "Nguyen Hue";
+        uint8_t splimPay[32];
+        splimPay[0] = 60;                               // currentSpeedLimit = 60 km/h
+        splimPay[1] = vmhud::kH50StickyNoPassingIn;     // sticky1 = no overtaking
+        splimPay[2] = vmhud::kH50StickyNone;
+        splimPay[3] = 1;                                // encoding flag
+        splimPay[4] = static_cast<uint8_t>(strlen(road));
+        memcpy(splimPay + 5, road, strlen(road));
+        const size_t splimLen = vmhud::h50BuildEncryptedFrame(
+            vmhud::kH50CmdSpeedLimitAndStick, splimPay, 5 + strlen(road),
+            1700000001u, enc, sizeof(enc), mockAesCbc, /*rxEndIdxMode=*/false);
+        CHECK_EQ_U(splimLen, 32, "H50 speedLimitAndStick padded to 32 bytes");
+
+        vmhud::H50Receiver<> rx;
+        int gotCount = 0;
+        vmhud::H50SpeedLimitState gotSp{};
+        std::string gotRoad;
+        // Feed in 2 BLE chunks (20B + 12B) to verify fragmented reassembly
+        auto onSpFrame = [&](const vmhud::H50Frame &f) {
+            if (vmhud::h50ParseSpeedLimitAndStick(f, gotSp)) {
+                ++gotCount;
+                if (gotSp.roadName && gotSp.roadNameLen > 0) {
+                    gotRoad.assign(reinterpret_cast<const char *>(gotSp.roadName), gotSp.roadNameLen);
+                }
+            }
+        };
+        rx.feed(enc, 20, mockAesCbc, onSpFrame);
+        CHECK_EQ_U(gotCount, 0, "H50Receiver waits for second chunk");
+        rx.feed(enc + 20, splimLen - 20, mockAesCbc, onSpFrame);
+        CHECK_EQ_U(gotCount, 1, "H50Receiver reassembles fragmented 32B frame");
+        CHECK_EQ_U(gotSp.currentSpeedLimit, 60, "H50 speedLimit == 60 km/h");
+        CHECK_EQ_U(vmhud::h50StickyAlertToSignCode(gotSp.stickyAlert1), vmhud::kSignNoPassingStart,
+                   "H50 sticky NoPassingIn -> kSignNoPassingStart");
+        CHECK(gotRoad == road, "H50 roadName decoded verbatim");
+
+        // 4) upcomingAlert (cmd=0x03): Slot 0 = SpeedLimit 50 @ 350m, Slot 1 = ResidentialIn @ 220m
+        uint8_t upPay[10] = {
+            vmhud::kH50AlertSpeedLimit,    0x00, 0x01, 0x5E, 50,   // 350 m, 50 km/h
+            vmhud::kH50AlertResidentialIn, 0x00, 0x00, 0xDC, 0,    // 220 m
+        };
+        const size_t upLen = vmhud::h50BuildEncryptedFrame(
+            vmhud::kH50CmdUpcomingAlert, upPay, sizeof(upPay),
+            1700000002u, enc, sizeof(enc), mockAesCbc, /*rxEndIdxMode=*/false);
+        vmhud::H50UpcomingAlerts gotUp{};
+        int gotUpCount = 0;
+        rx.feed(enc, upLen, mockAesCbc, [&](const vmhud::H50Frame &f) {
+            if (vmhud::h50ParseUpcomingAlert(f, gotUp)) ++gotUpCount;
+        });
+        CHECK_EQ_U(gotUpCount, 1, "H50 upcomingAlert parsed");
+        CHECK_EQ_U(gotUp.upcomingSpeedLimit, 50, "H50 upcoming speedLimit == 50 km/h");
+        CHECK_EQ_U(gotUp.upcomingSpeedDistM, 350, "H50 upcoming speedDist == 350 m");
+        CHECK_EQ_U(gotUp.signCode, vmhud::kSignResidentialStart, "H50 upcoming ResidentialIn -> kSignResidentialStart");
+        CHECK_EQ_U(gotUp.signDistM, 220, "H50 upcoming signDist == 220 m");
+
+        // 5) Camera alerts suppressed in upcomingAlert (user preference)
+        uint8_t camPay[10] = {
+            vmhud::kH50AlertSpeedLimitCamera, 0x00, 0x01, 0x90, 0,
+            vmhud::kH50AlertTrafficCamera,    0x00, 0x00, 0xC8, 0,
+        };
+        const size_t camLen = vmhud::h50BuildEncryptedFrame(
+            vmhud::kH50CmdUpcomingAlert, camPay, sizeof(camPay),
+            1700000003u, enc, sizeof(enc), mockAesCbc, /*rxEndIdxMode=*/false);
+        rx.feed(enc, camLen, mockAesCbc, [&](const vmhud::H50Frame &f) {
+            vmhud::h50ParseUpcomingAlert(f, gotUp);
+        });
+        CHECK_EQ_U(gotUp.upcomingSpeedLimit, 0, "H50 camera-only alert has no speed limit");
+        CHECK_EQ_U(gotUp.signCode, vmhud::kSignNone, "H50 camera alerts suppressed to kSignNone");
+
+        // 6) directionInfo (cmd=0x06) + updateGPSSpeed (cmd=0x50)
+        const char *turnRoad = "Le Loi";
+        uint8_t dirPay[32];
+        dirPay[0] = vmhud::kH50ManeuverTurnLeft;
+        dirPay[1] = 0x00; dirPay[2] = 0x01; dirPay[3] = 0x2C;  // 300 m
+        dirPay[4] = 1;
+        dirPay[5] = static_cast<uint8_t>(strlen(turnRoad));
+        memcpy(dirPay + 6, turnRoad, strlen(turnRoad));
+        const size_t dirLen = vmhud::h50BuildEncryptedFrame(
+            vmhud::kH50CmdDirectionInfo, dirPay, 6 + strlen(turnRoad),
+            1700000004u, enc, sizeof(enc), mockAesCbc, /*rxEndIdxMode=*/false);
+        vmhud::H50DirectionInfo gotDir{};
+        std::string gotTurnRoad;
+        rx.feed(enc, dirLen, mockAesCbc, [&](const vmhud::H50Frame &f) {
+            if (vmhud::h50ParseDirectionInfo(f, gotDir) && gotDir.roadName && gotDir.roadNameLen > 0) {
+                gotTurnRoad.assign(reinterpret_cast<const char *>(gotDir.roadName), gotDir.roadNameLen);
+            }
+        });
+        CHECK_EQ_U(gotDir.mazdaIcon, 2, "H50 TurnLeft -> Mazda HUD_LEFT (2)");
+        CHECK_EQ_U(gotDir.distanceM, 300, "H50 directionInfo distance == 300 m");
+        CHECK(gotTurnRoad == turnRoad, "H50 directionInfo roadName matches");
+
+        uint8_t spdPay[1] = {74};
+        const size_t spdLen = vmhud::h50BuildEncryptedFrame(
+            vmhud::kH50CmdUpdateGpsSpeed, spdPay, 1,
+            1700000005u, enc, sizeof(enc), mockAesCbc, /*rxEndIdxMode=*/false);
+        uint8_t gotGps = 0;
+        rx.feed(enc, spdLen, mockAesCbc, [&](const vmhud::H50Frame &f) {
+            vmhud::h50ParseGpsSpeed(f, gotGps);
+        });
+        CHECK_EQ_U(gotGps, 74, "H50 updateGPSSpeed == 74 km/h");
     }
 
     if (g_fail) {
