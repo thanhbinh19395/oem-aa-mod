@@ -233,19 +233,16 @@ inline uint8_t h50ManeuverToMazdaIcon(uint8_t maneuver) {
     case kH50ManeuverDepartLeft:
     case kH50ManeuverEndOfRoadLeft:
     case kH50ManeuverTurnLeft:
-    case kH50ManeuverRoundaboutLeft:
     case kH50ManeuverRoadIconLeft:
       return 2;   // HUD_LEFT
     case kH50ManeuverDepartRight:
     case kH50ManeuverEndOfRoadRight:
     case kH50ManeuverTurnRight:
-    case kH50ManeuverRoundaboutRight:
     case kH50ManeuverRoadIconRight:
       return 3;   // HUD_RIGHT
     case kH50ManeuverDepartStraight:
     case kH50ManeuverForkStraight:
     case kH50ManeuverMergeStraight:
-    case kH50ManeuverRoundaboutStraight:
     case kH50ManeuverTurnStraight:
       return 1;   // HUD_STRAIGHT
     case kH50ManeuverForkLeft:
@@ -254,11 +251,9 @@ inline uint8_t h50ManeuverToMazdaIcon(uint8_t maneuver) {
       return 14;  // HUD_FORK_RIGHT
     case kH50ManeuverForkSlightLeft:
     case kH50ManeuverTurnSlightLeft:
-    case kH50ManeuverRoundaboutSlightLeft:
       return 4;   // HUD_SLIGHT_LEFT
     case kH50ManeuverForkSlightRight:
     case kH50ManeuverTurnSlightRight:
-    case kH50ManeuverRoundaboutSlightRight:
       return 5;   // HUD_SLIGHT_RIGHT
     case kH50ManeuverMergeLeft:
     case kH50ManeuverMergeSlightLeft:
@@ -267,14 +262,30 @@ inline uint8_t h50ManeuverToMazdaIcon(uint8_t maneuver) {
     case kH50ManeuverMergeSlightRight:
       return 17;  // HUD_MERGE_RIGHT
     case kH50ManeuverTurnSharpLeft:
-    case kH50ManeuverRoundaboutSharpLeft:
       return 11;  // HUD_SHARP_LEFT
     case kH50ManeuverTurnSharpRight:
-    case kH50ManeuverRoundaboutSharpRight:
       return 9;   // HUD_SHARP_RIGHT
     case kH50ManeuverUturn:
-    case kH50ManeuverRoundaboutUturn:
       return 13;  // HUD_U_TURN_LEFT
+    // Mazda HUD native right-hand-traffic roundabout bank (37..48, live-verified on CMU150):
+    // 37=U-turn(6h), 39=SharpRight, 40=Right(3h), 42=SlightRight,
+    // 43=Straight(12h), 45=SlightLeft, 46=Left(9h), 48=SharpLeft.
+    case kH50ManeuverRoundaboutUturn:
+      return 37;
+    case kH50ManeuverRoundaboutSharpRight:
+      return 39;
+    case kH50ManeuverRoundaboutRight:
+      return 40;
+    case kH50ManeuverRoundaboutSlightRight:
+      return 42;
+    case kH50ManeuverRoundaboutStraight:
+      return 43;
+    case kH50ManeuverRoundaboutSlightLeft:
+      return 45;
+    case kH50ManeuverRoundaboutLeft:
+      return 46;
+    case kH50ManeuverRoundaboutSharpLeft:
+      return 48;
     default:
       return kMazdaIconStraight;
   }

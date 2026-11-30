@@ -786,6 +786,10 @@ int main()
         CHECK_EQ_U(gotDir.mazdaIcon, 2, "H50 TurnLeft -> Mazda HUD_LEFT (2)");
         CHECK_EQ_U(gotDir.distanceM, 300, "H50 directionInfo distance == 300 m");
         CHECK(gotTurnRoad == turnRoad, "H50 directionInfo roadName matches");
+        CHECK_EQ_U(vmhud::h50ManeuverToMazdaIcon(vmhud::kH50ManeuverRoundaboutUturn),       37, "H50 RoundaboutUturn -> Mazda 37");
+        CHECK_EQ_U(vmhud::h50ManeuverToMazdaIcon(vmhud::kH50ManeuverRoundaboutRight),       40, "H50 RoundaboutRight -> Mazda 40");
+        CHECK_EQ_U(vmhud::h50ManeuverToMazdaIcon(vmhud::kH50ManeuverRoundaboutStraight),    43, "H50 RoundaboutStraight -> Mazda 43");
+        CHECK_EQ_U(vmhud::h50ManeuverToMazdaIcon(vmhud::kH50ManeuverRoundaboutLeft),        46, "H50 RoundaboutLeft -> Mazda 46");
 
         uint8_t spdPay[1] = {74};
         const size_t spdLen = vmhud::h50BuildEncryptedFrame(
