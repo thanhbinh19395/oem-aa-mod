@@ -45,12 +45,17 @@
 #include "common/translit.h"              // hud_translit::fold() — shared Latin street-name fold
 
 #include <cstring>
+#include <cstddef>
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
+#include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 #include <cstdio>
 #include <cstdlib>
@@ -92,6 +97,11 @@ namespace {
 // the SAME well-known name fails dbus_bus_request_name -> JCIDBUS_conn_connect
 // returns 0 -> sender thread exits -> no HUD. So CarPlay uses its own name.
 constexpr const char *kBusName = "com.jci.carplay.hud";
+#ifdef __linux__
+// Abstract AF_UNIX SOCK_DGRAM endpoint signaled by splim_seriald on any
+// SPLIM / OVER / NEXTSPLIM / NAV change for <1 ms HUD wakeup.
+constexpr const char *kHudWakeSockName = "vmhud_hud";
+#endif
 
 // === Mazda HUD turn-icon enum =================================
 //
@@ -222,7 +232,9 @@ std::condition_variable g_cv;
 std::mutex              g_cv_mu;
 std::atomic<bool>       g_active{false};        // sender pipeline live (setup done)
 std::atomic<bool>       g_stop{false};          // stop requested
-std::atomic<uint32_t>   g_splim_tick{0};        // [VN-PATCH] ticker -> wakes sender to re-poll splim + re-assert
+std::atomic<uint32_t>   g_splim_tick{0};        // [VN-PATCH] 2Hz keepalive tick -> wakes sender to re-assert HUD
+std::atomic<uint32_t>   g_splim_ipc_seq{0};     // event-driven wakeup seq bumped on splim_seriald datagram
+std::atomic<bool>       g_splim_ipc_seen{false};// true once splim_seriald wakeup arrives -> throttle idle file polls to 2s
 std::atomic<bool>       g_have_guidance{false}; // [KEEPALIVE] route active -> re-assert HUD frame each tick
 std::atomic<long>       g_last_nav{0};          // [NAV-END] unix sec of last nav msg; sender clears HUD if stale
 std::atomic<bool>       g_clear_req{false};     // [NAV-END] in-app nav-off (TBT off, CarPlay still connected) -> blank maneuver, KEEP sign
@@ -721,17 +733,77 @@ void sender_teardown()
     LOGD("hud sender: worker stopped, connection freed");
 }
 
-// [VN-PATCH] ~2Hz ticker: nudges the sender to re-read /data_persist/splim and
-// re-assert the HUD frame even when the AA snapshot is static. Uses usleep()
-// (libc, relative) + a plain cv notify — deliberately NOT
-// condition_variable::wait_for, whose std::chrono dependency needs
-// GLIBCXX_3.4.19, a libstdc++ symbol the CMU's older libstdc++ lacks.
+// Open and bind the abstract AF_UNIX SOCK_DGRAM socket (\0vmhud_hud) used by
+// splim_seriald to wake us in <1 ms whenever SPLIM/OVER/NEXTSPLIM/NAV changes.
+// Returns fd >= 0 on success, or -1 (caller falls back to 500 ms polling).
+static int open_wake_socket()
+{
+#ifdef __linux__
+    int fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    int fl = ::fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int fdfl = ::fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0) (void)::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+
+    struct sockaddr_un addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    const size_t name_len = std::strlen(kHudWakeSockName);
+    addr.sun_path[0] = '\0';
+    std::memcpy(addr.sun_path + 1, kHudWakeSockName, name_len);
+    const socklen_t addr_len =
+        static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
+
+    if (::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), addr_len) != 0) {
+        LOGW("hud ticker: bind(@%s) failed errno=%d — falling back to 500ms poll",
+             kHudWakeSockName, errno);
+        ::close(fd);
+        return -1;
+    }
+    LOGD("hud ticker: listening on abstract @%s for <1ms splim/nav wakeups", kHudWakeSockName);
+    return fd;
+#else
+    return -1;
+#endif
+}
+
+// [VN-PATCH] Event-driven wakeup + ~2Hz keepalive ticker: blocks in poll(500 ms)
+// on abstract @vmhud_hud so splim_seriald changes wake sender_main in <1 ms
+// with zero busy-spinning, while idle timeouts keep the 2Hz native HUD
+// keepalive cadence. Deliberately avoids std::condition_variable::wait_for
+// (needs GLIBCXX_3.4.19 which the CMU's libstdc++ lacks).
 void *splim_ticker_main(void *)
 {
+    int wake_fd = open_wake_socket();
     while (!g_stop.load(std::memory_order_relaxed)) {
-        usleep(500 * 1000);   // ~2Hz native cadence
-        g_splim_tick.fetch_add(1, std::memory_order_relaxed);
-        wake_sender();
+        if (wake_fd >= 0) {
+            struct pollfd pfd = { wake_fd, POLLIN, 0 };
+            int pr = ::poll(&pfd, 1, 500);
+            if (g_stop.load(std::memory_order_relaxed)) break;
+            if (pr > 0 && (pfd.revents & POLLIN)) {
+                char drain[32];
+                while (::recv(wake_fd, drain, sizeof(drain), MSG_DONTWAIT) > 0) {
+                    // Coalesce burst wakeups into a single sender pass.
+                }
+                g_splim_ipc_seen.store(true, std::memory_order_relaxed);
+                g_splim_ipc_seq.fetch_add(1, std::memory_order_release);
+                wake_sender();
+                continue;
+            }
+            if (pr < 0 && errno == EINTR) continue;
+            // 500 ms keepalive timeout (or unexpected poll error) -> 2Hz tick.
+            g_splim_tick.fetch_add(1, std::memory_order_relaxed);
+            wake_sender();
+        } else {
+            usleep(500 * 1000);   // ~2Hz native cadence fallback
+            if (g_stop.load(std::memory_order_relaxed)) break;
+            g_splim_tick.fetch_add(1, std::memory_order_relaxed);
+            wake_sender();
+        }
+    }
+    if (wake_fd >= 0) {
+        ::close(wake_fd);
     }
     return nullptr;
 }
@@ -770,6 +842,14 @@ void *sender_main(void *)
     bool         prev_vmnav = false;
     bool         pending_restore = false;
     uint32_t     last_tick = 0;
+    uint32_t     last_ipc_seq = 0;
+    int64_t      last_file_poll_ms = 0;
+    uint16_t     cached_splim = 0;
+    bool         cached_over = false;
+    bool         cached_has_inc = false;
+    hud_next_splim::IncomingAlert cached_inc_alert = {};
+    bool         cached_has_vmnav = false;
+    NaviSnapshot cached_vmnav = {};
     hud_next_splim::AlertController next_ctrl;
 
     // [NAV-END] Fresh bring-up: if no route is active (neither CarPlay iAP2 nor
@@ -796,11 +876,33 @@ void *sender_main(void *)
             if (s1 == s2) break;
         }
 
-        uint16_t splim = read_splim();
+        const uint32_t cur_ipc_seq = g_splim_ipc_seq.load(std::memory_order_acquire);
+        const bool ipc_woke = (cur_ipc_seq != last_ipc_seq);
+        const int64_t now_ms = mono_ms();
+        // Once splim_seriald event-driven wakeups are active, only re-poll /tmp/*
+        // every 2 s in steady state for staleness expiry (75% fewer file syscalls);
+        // any real change wakes us immediately via ipc_woke (<1 ms).
+        const int64_t poll_interval_ms =
+            g_splim_ipc_seen.load(std::memory_order_relaxed) ? 2000LL : 500LL;
+        const bool should_poll_files =
+            ipc_woke || (last_file_poll_ms == 0) ||
+            ((now_ms - last_file_poll_ms) >= poll_interval_ms);
+
+        if (should_poll_files) {
+            last_ipc_seq = cur_ipc_seq;
+            last_file_poll_ms = now_ms;
+            cached_splim = read_splim();
+            cached_over = (cached_splim != 0 && read_over());
+            cached_has_inc = read_vmnextsplim(cached_inc_alert);
+            cached_has_vmnav = (!g_have_guidance.load(std::memory_order_acquire) &&
+                                read_vmnav(cached_vmnav));
+        }
+
+        uint16_t splim = cached_splim;
         bool splim_changed = (splim != prev_splim);
         // [OVERSPEED] Keep the posted speed limit steady on the HUD and display
         // "QUÁ TỐC" on the street-name strip while overspeeding.
-        const bool over = (splim != 0 && read_over());
+        const bool over = cached_over;
         const bool over_changed = (over != prev_over);
         const uint16_t painted = splim;
 
@@ -814,6 +916,11 @@ void *sender_main(void *)
             LOGD("hud: CarPlay session gone -> full HUD wipe (incl sign)");
             next_ctrl.on_full_clear();
             pending_restore = false;
+            last_file_poll_ms = 0;
+            cached_splim = 0;
+            cached_over = false;
+            cached_has_inc = false;
+            cached_has_vmnav = false;
             if (send_clear(sync_bit)) {
                 g_have_guidance.store(false, std::memory_order_relaxed);
                 prev           = {};
@@ -825,8 +932,8 @@ void *sender_main(void *)
             }
         } else {
             // Advance the 10-second upcoming speed-limit alert controller.
-            hud_next_splim::IncomingAlert inc_alert;
-            const bool has_inc = read_vmnextsplim(inc_alert);
+            const hud_next_splim::IncomingAlert &inc_alert = cached_inc_alert;
+            const bool has_inc = cached_has_inc;
             bool cp_guiding = g_have_guidance.load(std::memory_order_acquire);
 
             if (nav_req) {
@@ -837,7 +944,7 @@ void *sender_main(void *)
             }
 
             const hud_next_splim::StepResult ns =
-                next_ctrl.step(mono_ms(), has_inc ? &inc_alert : nullptr, cp_guiding);
+                next_ctrl.step(now_ms, has_inc ? &inc_alert : nullptr, cp_guiding);
 
             if (ns.just_ended) {
                 pending_restore = true;
@@ -890,6 +997,8 @@ void *sender_main(void *)
                 // BLE nav is active, hand the HUD straight over to VietMap without wiping.
                 NaviSnapshot vmnav_snap;
                 if (read_vmnav(vmnav_snap)) {
+                    cached_vmnav = vmnav_snap;
+                    cached_has_vmnav = true;
                     if (over) {
                         apply_overspeed_snap(vmnav_snap);
                     }
@@ -926,13 +1035,12 @@ void *sender_main(void *)
                     }
                 }
             } else {
-                // Only poll /tmp/vmnav when CarPlay iAP2 is NOT actively guiding (zero overhead
+                // Only use /tmp/vmnav when CarPlay iAP2 is NOT actively guiding (zero overhead
                 // during Apple Maps / Google Maps turns).
-                NaviSnapshot vmnav_snap;
-                const bool using_vmnav = (!cp_guiding && read_vmnav(vmnav_snap));
+                const bool using_vmnav = (!cp_guiding && cached_has_vmnav);
                 NaviSnapshot curSnap =
                     cp_guiding  ? snap :
-                    using_vmnav ? vmnav_snap : kBlankSnap;
+                    using_vmnav ? cached_vmnav : kBlankSnap;
                 if (over) {
                     apply_overspeed_snap(curSnap);
                 }
@@ -1007,8 +1115,9 @@ void *sender_main(void *)
                         last_processed  = s2;
                         pending_restore = false;
                     }
-                } else if (cp_guiding || using_vmnav || prev_splim != 0) {
-                    // [KEEPALIVE] Ticker woke us with no change -> re-assert the
+                } else if ((cp_guiding || using_vmnav || prev_splim != 0) &&
+                           g_splim_tick.load(std::memory_order_relaxed) != last_tick) {
+                    // [KEEPALIVE] 500 ms ticker woke us with no change -> re-assert the
                     // last frame so the cluster ECU doesn't age out the maneuver OR
                     // the speed-limit (native re-asserts ~2Hz).
                     send_one(prev, prev, sync_bit, painted, false, /*force=*/true);
@@ -1016,9 +1125,10 @@ void *sender_main(void *)
             }
         }
 
-        // Predicated wait — wake on stop, snapshot change, clear request, or
-        // splim ticker tick. Plain wait() (no timeout/clock): wait_for would
-        // pull std::chrono::steady_clock::now@GLIBCXX_3.4.19 the CMU lacks.
+        // Predicated wait — wake on stop, snapshot change, clear request,
+        // event-driven splim_seriald wakeup (<1 ms), or 2Hz keepalive tick.
+        // Plain wait() (no timeout/clock): wait_for would pull
+        // std::chrono::steady_clock::now@GLIBCXX_3.4.19 the CMU lacks.
         last_tick = g_splim_tick.load(std::memory_order_relaxed);
         std::unique_lock<std::mutex> lk(g_cv_mu);
         g_cv.wait(lk, [&]() {
@@ -1026,6 +1136,7 @@ void *sender_main(void *)
                    g_clear_req.load(std::memory_order_acquire) ||
                    g_fullclear_req.load(std::memory_order_acquire) ||
                    g_seq.load(std::memory_order_acquire) != last_processed ||
+                   g_splim_ipc_seq.load(std::memory_order_acquire) != last_ipc_seq ||
                    g_splim_tick.load(std::memory_order_relaxed) != last_tick;
         });
       } catch (...) {

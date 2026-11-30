@@ -24,12 +24,15 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -49,6 +52,9 @@
 #define VMNEXTSPLIM_PATH "/tmp/vmnextsplim"
 #define VMNEXTSPLIM_TMP  "/tmp/vmnextsplim.tmp"
 #define LOCK_PATH      "/tmp/splim_seriald.lock"
+// Abstract AF_UNIX SOCK_DGRAM endpoint listened to by blmjcicarplay (hud_send.cpp)
+// for <1 ms event-driven wakeup whenever SPLIM/OVER/NEXTSPLIM/NAV changes.
+#define HUD_WAKE_SOCK_NAME "vmhud_hud"
 #define DEFAULT_BAUD   B115200
 #define SPLIM_LINE_MAX 384   // fits "NAV <icon> <dist_m> <utf8_road>" cleanly
 #define VMNAV_ROAD_MAX 255
@@ -60,8 +66,52 @@
 
 static volatile sig_atomic_t g_stop = 0;
 static int g_lock_fd = -1;
+static int g_wake_fd = -1;
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+static void init_hud_wake_socket(void)
+{
+    if (g_wake_fd >= 0)
+        return;
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd < 0)
+        return;
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0)
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    int fdfl = fcntl(fd, F_GETFD, 0);
+    if (fdfl >= 0)
+        (void)fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+    g_wake_fd = fd;
+}
+
+static void close_hud_wake_socket(void)
+{
+    if (g_wake_fd >= 0) {
+        close(g_wake_fd);
+        g_wake_fd = -1;
+    }
+}
+
+// Fire-and-forget 1-byte datagram to wake hud_send.cpp's poll() immediately (<1 ms).
+// Safe when blmjcicarplay is not running (ECONNREFUSED, non-blocking, ~2 us).
+static void notify_hud_wakeup(void)
+{
+    if (g_wake_fd < 0)
+        return;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    const size_t name_len = sizeof(HUD_WAKE_SOCK_NAME) - 1;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, HUD_WAKE_SOCK_NAME, name_len);
+    const socklen_t addr_len =
+        (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
+    static const char kPing = 'W';
+    (void)sendto(g_wake_fd, &kPing, 1, MSG_DONTWAIT | MSG_NOSIGNAL,
+                 (const struct sockaddr *)&addr, addr_len);
+}
 
 // Monotonic seconds via Linux sysinfo() (in libc on glibc 2.11+, no -lrt needed).
 // Immune to RTC / GPS / NTP wall-clock jumps.
@@ -548,6 +598,7 @@ static void reset_ephemeral_files(SerialState *st)
         st->last_nav_active = 0;
         st->last_next_id = 0;
     }
+    notify_hud_wakeup();
 }
 
 static void feed_byte(int fd, char *buf, size_t *len, int *discard,
@@ -587,6 +638,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         if (limit != st->last_limit) {
                             fprintf(stderr, LOG_TAG "splim=%d km/h\n", limit);
                             st->last_limit = limit;
+                            notify_hud_wakeup();
                         }
                     }
                 }
@@ -601,6 +653,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                     if (st->last_over) {
                         clear_splim_over();
                         st->last_over = 0;
+                        notify_hud_wakeup();
                         fprintf(stderr, LOG_TAG "over=0\n");
                     }
                     if (fd >= 0)
@@ -617,6 +670,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                             st->last_over_wall = now_wall;
                             if (!st->last_over) {
                                 st->last_over = 1;
+                                notify_hud_wakeup();
                                 fprintf(stderr, LOG_TAG "over=1\n");
                             }
                         }
@@ -644,6 +698,9 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         st->last_next_id = next_id;
                         st->last_next_limit = next_limit;
                         st->last_next_dist = next_dist;
+                        if (changed) {
+                            notify_hud_wakeup();
+                        }
                     }
                 }
                 if (fd >= 0) {
@@ -660,6 +717,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         st->last_nav_icon = 0;
                         st->last_nav_dist = 0;
                         st->last_nav_road[0] = '\0';
+                        notify_hud_wakeup();
                         fprintf(stderr, LOG_TAG "nav=OFF\n");
                     }
                     if (fd >= 0)
@@ -684,6 +742,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                                 st->last_nav_dist = nav_dist;
                                 snprintf(st->last_nav_road, sizeof(st->last_nav_road),
                                          "%s", nav_road);
+                                notify_hud_wakeup();
                                 fprintf(stderr, LOG_TAG "nav icon=%d dist=%lu road=\"%s\"\n",
                                         nav_icon, nav_dist, nav_road);
                             }
@@ -730,6 +789,8 @@ int main(int argc, char **argv)
 
     if (acquire_lock() != 0)
         return 1;
+
+    init_hud_wake_socket();
 
     clear_splim_over();
     clear_vmnav();
@@ -843,6 +904,7 @@ int main(int argc, char **argv)
     reset_ephemeral_files(&st);
     if (fd >= 0)
         close(fd);
+    close_hud_wake_socket();
     release_lock();
     return 0;
 }

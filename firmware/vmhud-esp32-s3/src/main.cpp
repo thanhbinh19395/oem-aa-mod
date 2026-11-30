@@ -530,10 +530,11 @@ static void onFrame(const vmhud::Frame &frame, void *user) {
     g_postedLimit.store(cam.currentLimit, std::memory_order_release);
     if (cam.currentLimit != prevLim) {
       g_cphForceNotify.store(true, std::memory_order_release);
-    }
-    if (cam.currentLimit >= 5 && cam.currentLimit <= 200) {
-      // Request prompt USB CDC transmission from loop() (<= 10 ms latency)
-      g_splimForceEmit.store(true, std::memory_order_release);
+      if (cam.currentLimit >= 5 && cam.currentLimit <= 200) {
+        // Request prompt USB CDC transmission from loop() (<= 10 ms latency) on change only;
+        // steady limits are refreshed by kKeepaliveMs (2 s).
+        g_splimForceEmit.store(true, std::memory_order_release);
+      }
     }
     if (cam.nextLimit >= 5 && cam.nextLimit <= 200) {
       g_camNextDist.store(cam.nextDist, std::memory_order_relaxed);
