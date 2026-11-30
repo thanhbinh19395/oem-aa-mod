@@ -23,8 +23,8 @@ static constexpr uint32_t kVmOrphanAclGraceMs  = 4000;
 static constexpr uint32_t kWakePostReadyDelayMs = 500;
 static constexpr uint32_t kWakeRotateMs        = 4000;
 static constexpr uint32_t kCphKeepaliveMs      = 5000;
-static constexpr uint32_t kSignHoldStaleMs     = 8000;
-static constexpr uint32_t kSignDistStaleMs     = 5000;
+static constexpr uint32_t kSignHoldStaleMs     = 4500;
+static constexpr uint32_t kSignDistStaleMs     = 3500;
 static constexpr uint32_t kSpeedStaleMs        = 5000;
 
 #ifdef VMHUD_BOARD_C3
@@ -1182,20 +1182,24 @@ void loop() {
         g_lastAlertImgLen = alertLen;
         const vmhud::AlertImageClassification cls = vmhud::classifyAlertJpeg(jpegScratch, alertLen);
         g_imgNextLimit = cls.speedLimit;
-        g_imgSignCode = cls.signCode;
+        // Speed camera (0x20) and traffic camera (0x21) are disabled per user preference.
+        const bool isSuppressedCamera = (cls.signCode == vmhud::kSignSpeedCamera ||
+                                         cls.signCode == vmhud::kSignTrafficCamera);
+        g_imgSignCode = isSuppressedCamera ? vmhud::kSignNone : cls.signCode;
         if (cls.speedLimit != 0) {
           g_imgNextRxMs = now;
           debugLogf("[SIGN] speed=%u score=%.3f margin=%.3f\n",
                     (unsigned)cls.speedLimit, cls.score, cls.margin);
-        } else if (cls.signCode != vmhud::kSignNone) {
+        } else if (g_imgSignCode != vmhud::kSignNone) {
           g_imgSignRxMs = now;
           debugLogf("[SIGN] code=0x%02X score=%.3f margin=%.3f\n",
-                    (unsigned)cls.signCode, cls.score, cls.margin);
+                    (unsigned)g_imgSignCode, cls.score, cls.margin);
         } else {
-          // Non-sign image (e.g. weather icon): discard any accompanying overlay text.
+          // Non-sign or suppressed image: discard any accompanying overlay text.
           std::lock_guard<std::mutex> guard(g_alertImgMutex);
           g_overlaySignText[0] = '\0';
-          debugLogf("[SIGN] unrecognized score=%.3f margin=%.3f\n", cls.score, cls.margin);
+          debugLogf("[SIGN] ignored/unrecognized code=0x%02X score=%.3f margin=%.3f\n",
+                    (unsigned)cls.signCode, cls.score, cls.margin);
         }
       } else {
         if (g_imgNextLimit != 0) g_imgNextRxMs = now;

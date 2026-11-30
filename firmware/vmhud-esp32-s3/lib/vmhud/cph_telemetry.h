@@ -65,85 +65,30 @@ inline bool evaluateOverspeed(uint8_t postedLimit, uint16_t currentSpeedKmh,
   return currentSpeedKmh > uint16_t(postedLimit) + uint16_t(toleranceKmh);
 }
 
-// Quantize raw approaching distance in meters into ActivityKit-safe display buckets:
-//   0      -> 0 (no distance)
-//   1..50  -> 50
-//   51..100 -> 100
-//   101..150 -> 150
-//   151..200 -> 200
-//   201..250 -> 250
-//   251..300 -> 300
-//   301..400 -> 400
-//   401..500 -> 500
-//   > 500  -> 501 (beyond 500m threshold: distance hidden on CarPlay UI)
+// Quantize raw approaching distance in meters into 2 coarse ActivityKit-safe display buckets:
+//   0        -> 0 (no distance)
+//   1..100   -> 100
+//   101..500 -> 500
+//   > 500    -> 501 (beyond 500m threshold: distance hidden on CarPlay UI)
 inline uint16_t quantizeApproachBucket(uint16_t distM) {
   if (distM == 0)   return 0;
-  if (distM <= 50)  return 50;
   if (distM <= 100) return 100;
-  if (distM <= 150) return 150;
-  if (distM <= 200) return 200;
-  if (distM <= 250) return 250;
-  if (distM <= 300) return 300;
-  if (distM <= 400) return 400;
   if (distM <= 500) return 500;
   return 501;
 }
 
-// Map CMD 0x01 camera type byte into fallback VietMapSignCode when no explicit
-// CMD 0x08 / CMD 0x41 prohibition sign image is active.
-inline uint8_t cameraTypeToSignCode(uint8_t camType, uint16_t camDist) {
-  if (camType == 0 || camDist == 0 || camDist >= 60000u) return kSignNone;
-  // In VietMap DJBT CMD 0x01, type 1 represents speed-limit / speed-camera cell;
-  // higher non-zero camera types represent red-light / surveillance / traffic cameras.
-  return (camType == 1) ? kSignSpeedCamera : kSignTrafficCamera;
+// Camera alerts (speed camera 0x20 and traffic camera 0x21) are disabled per user preference.
+inline uint8_t cameraTypeToSignCode(uint8_t /*camType*/, uint16_t /*camDist*/) {
+  return kSignNone;
 }
 
-// Extract a genuine approaching camera alert from VietMap CMD 0x01 Slot 0 while
-// ignoring steady-state posted-limit records (both 4-byte single-slot frames and
-// 8-byte 2-slot frames where Slot 1 is empty or carries synthetic 100m distance)
-// and avoiding masking an upcoming speed-limit transition (`cam.nextLimit != 0`).
-inline bool extractCmd01CameraAlert(const Frame &frame,
-                                    const CameraParseResult &cam,
+inline bool extractCmd01CameraAlert(const Frame & /*frame*/,
+                                    const CameraParseResult & /*cam*/,
                                     uint8_t &outSignCode,
                                     uint16_t &outDistM) {
   outSignCode = kSignNone;
   outDistM = 0;
-  if (frame.command != 1 || frame.size < 4 || (frame.size % 4) != 0 || !frame.payload) {
-    return false;
-  }
-  // If Slot 0 represents an upcoming speed-limit zone change, let upcomingSpeedLimit own the badge.
-  if (cam.nextLimit >= 5 && cam.nextLimit <= 200 && cam.nextLimit != cam.currentLimit) {
-    return false;
-  }
-  const uint8_t  type0 = frame.payload[0];
-  const uint16_t dist0 = be16(frame.payload + 1);
-  if (type0 == 0 || dist0 == 0 || dist0 >= 60000u) {
-    return false;
-  }
-  // In VietMap DJBT CMD 0x01, type == 1 is used for the road's posted speed limit whenever
-  // only a single active entry is sent (either a 4-byte frame or an 8-byte frame with an
-  // empty second slot {0,0,0,0}) or when both slots carry the synthetic 100m placeholder.
-  if (type0 == 1) {
-    if (frame.size < 8) {
-      return false;
-    }
-    const uint8_t  type1 = frame.payload[4];
-    const uint16_t dist1 = be16(frame.payload + 5);
-    const uint8_t  lim1  = frame.payload[7];
-    if (type1 == 0 && lim1 == 0) {
-      return false;
-    }
-    if (dist0 == 100u && dist1 == 100u) {
-      return false;
-    }
-  }
-  const uint8_t code = cameraTypeToSignCode(type0, dist0);
-  if (code == kSignNone) {
-    return false;
-  }
-  outSignCode = code;
-  outDistM = dist0;
-  return true;
+  return false;
 }
 
 inline size_t encodeCphFrame(const CphTelemetryState &st, uint8_t out[kCphMaxFrameBytes]) {
@@ -212,25 +157,46 @@ inline bool decodeCphFrame(const uint8_t *buf, size_t len, CphTelemetryState &ou
   return true;
 }
 
-// Parse CMD 0x06 meter strings (e.g. "295 m", "80m") into quantized buckets so
-// 1Hz meter countdowns do not spam BLE notifications and exhaust iOS ActivityKit budget.
+// Parse CMD 0x06 distance strings (e.g. "295 m", "80m", "1.2 km", "0,4km") into quantized buckets so
+// 1Hz meter/km countdowns do not spam BLE notifications and exhaust iOS ActivityKit budget.
 inline bool quantizeOverlayMeterText(const char *txt, uint16_t &outBucket) {
   if (!txt || txt[0] == '\0') return false;
   size_t i = 0;
   while (txt[i] == ' ') ++i;
   if (txt[i] < '0' || txt[i] > '9') return false;
-  uint32_t val = 0;
+  uint32_t whole = 0;
   while (txt[i] >= '0' && txt[i] <= '9') {
-    val = val * 10u + uint32_t(txt[i] - '0');
-    if (val > 60000u) return false;
+    whole = whole * 10u + uint32_t(txt[i] - '0');
+    if (whole > 60000u) return false;
     ++i;
   }
-  while (txt[i] == ' ') ++i;
-  if ((txt[i] != 'm' && txt[i] != 'M') || txt[i + 1] != '\0') {
-    return false;
+  uint32_t frac = 0;
+  uint32_t fracScale = 1;
+  bool hasFrac = false;
+  if (txt[i] == '.' || txt[i] == ',') {
+    hasFrac = true;
+    ++i;
+    while (txt[i] >= '0' && txt[i] <= '9') {
+      if (fracScale < 1000u) {
+        frac = frac * 10u + uint32_t(txt[i] - '0');
+        fracScale *= 10u;
+      }
+      ++i;
+    }
   }
-  outBucket = quantizeApproachBucket(static_cast<uint16_t>(val));
-  return true;
+  while (txt[i] == ' ') ++i;
+  if ((txt[i] == 'k' || txt[i] == 'K') && (txt[i + 1] == 'm' || txt[i + 1] == 'M') &&
+      txt[i + 2] == '\0') {
+    uint32_t meters = whole * 1000u + (frac * 1000u + fracScale / 2u) / fracScale;
+    if (meters > 60000u) meters = 60000u;
+    outBucket = quantizeApproachBucket(static_cast<uint16_t>(meters));
+    return true;
+  }
+  if (!hasFrac && (txt[i] == 'm' || txt[i] == 'M') && txt[i + 1] == '\0') {
+    outBucket = quantizeApproachBucket(static_cast<uint16_t>(whole));
+    return true;
+  }
+  return false;
 }
 
 // Returns true when two states differ in any CarPlay-visible semantic property
