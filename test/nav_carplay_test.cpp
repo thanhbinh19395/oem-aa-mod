@@ -74,10 +74,15 @@ static std::vector<uint8_t> make_maneuver(uint32_t idx, uint32_t mtype,
     return b;
 }
 
-static std::vector<uint8_t> make_guidance(int32_t dist_m, uint16_t head = 0, uint16_t count = 0)
+static std::vector<uint8_t> make_guidance(int32_t dist_m, uint16_t head = 0, uint16_t count = 0,
+                                          const char *curr_road = nullptr)
 {
     std::vector<uint8_t> b(1628, 0);
     *reinterpret_cast<uint32_t *>(b.data()) = 0x8058;
+    if (curr_road && curr_road[0]) {
+        strncpy(reinterpret_cast<char *>(b.data() + 0x2c), curr_road, 255);
+        *reinterpret_cast<uint16_t *>(b.data() + 0x12c) = static_cast<uint16_t>(strlen(curr_road));
+    }
     *reinterpret_cast<uint32_t *>(b.data() + 0x34c) = (uint32_t)dist_m;
     *reinterpret_cast<uint16_t *>(b.data() + 0x458) = head;
     *reinterpret_cast<uint16_t *>(b.data() + 0x656) = count;
@@ -335,6 +340,61 @@ int main()
         CHECK_EQ_U(g_last_turn_side, 1, "Direct switch to Google Maps updates to SIDE_LEFT");
         CHECK_EQ_S(g_last_turn_road, "Nam Kỳ Khởi Nghĩa", "Direct switch to Google Maps road");
         CHECK_EQ_U(g_last_dist_m, 180, "Direct switch to Google Maps distance 180m");
+    }
+
+    printf("\n=== Test 18: Google Maps empty road & desc -> fallback to 0x8058 currRoadName + maneuver label ===\n");
+    {
+        nav_request_reset();
+        // 1. Before any 0x8058 currRoadName arrives: empty road + empty desc -> short maneuver label
+        auto m0 = make_maneuver(0, 2, "", "");  // RightTurn, no text, no road
+        nav_on_devmgr_msg(m0.data(), m0.size());
+        CHECK_EQ_U(g_last_turn_event, 4, "empty Google Maps RightTurn event is EV_TURN");
+        CHECK_EQ_U(g_last_turn_side, 2, "empty Google Maps RightTurn side is SIDE_RIGHT");
+        CHECK_EQ_S(g_last_turn_road, "Rẽ phải", "falls back to maneuver label when currRoadName absent");
+
+        // 2. Guidance 0x8058 arrives carrying currRoadName at +0x2c -> upgrades strip to currRoadName
+        auto g1 = make_guidance(300, 0, 0, "Nguyễn Thị Minh Khai");
+        nav_on_devmgr_msg(g1.data(), g1.size());
+        CHECK_EQ_S(g_last_turn_road, "Nguyễn Thị Minh Khai", "0x8058 currRoadName populates empty maneuver");
+
+        // 3. Delta distance-only 0x8058 tick (currRoadName empty) keeps latched currRoadName
+        auto g2 = make_guidance(250, 0, 0, nullptr);
+        nav_on_devmgr_msg(g2.data(), g2.size());
+        CHECK_EQ_S(g_last_turn_road, "Nguyễn Thị Minh Khai", "delta 0x8058 preserves latched currRoadName");
+
+        // 4. Whitespace-only road & desc also fall through to latched currRoadName
+        auto m1 = make_maneuver(0, 1, "   ", " ");
+        nav_on_devmgr_msg(m1.data(), m1.size());
+        CHECK_EQ_U(g_last_turn_side, 1, "whitespace maneuver side is SIDE_LEFT");
+        CHECK_EQ_S(g_last_turn_road, "Nguyễn Thị Minh Khai", "whitespace-only road/desc falls back to currRoadName");
+
+        // 5. Real afterManeuverRoadName still takes priority over latched currRoadName
+        auto m2 = make_maneuver(0, 1, "Rẽ trái", "Hai Bà Trưng");
+        nav_on_devmgr_msg(m2.data(), m2.size());
+        CHECK_EQ_S(g_last_turn_road, "Hai Bà Trưng", "afterManeuverRoadName beats currRoadName");
+
+        // 6. Real maneuverDesc takes priority over latched currRoadName when road is empty
+        auto m3 = make_maneuver(0, 2, "Rẽ phải tại ngã tư", "");
+        nav_on_devmgr_msg(m3.data(), m3.size());
+        CHECK_EQ_S(g_last_turn_road, "Rẽ phải tại ngã tư", "maneuverDesc beats currRoadName");
+
+        // 7. nav_request_reset() clears latched currRoadName (no leakage across routes)
+        nav_request_reset();
+        auto m4 = make_maneuver(0, 29, "", "", 1, 0, 0);  // RoundaboutExit2, empty road & desc
+        nav_on_devmgr_msg(m4.data(), m4.size());
+        CHECK_EQ_U(g_last_turn_event, 13, "reset roundabout event is EV_ROUNDABOUT");
+        CHECK_EQ_S(g_last_turn_road, "Vòng xuyến ra 2", "currRoadName cleared on reset -> roundabout label");
+
+        // 8. Additional maneuver labels (U-turn & Destination) when everything is empty
+        nav_request_reset();
+        auto m5 = make_maneuver(0, 4, "", "");  // UTurn
+        nav_on_devmgr_msg(m5.data(), m5.size());
+        CHECK_EQ_S(g_last_turn_road, "Quay đầu", "UTurn fallback label");
+
+        nav_request_reset();
+        auto m6 = make_maneuver(0, 12, "", "");  // Arrive
+        nav_on_devmgr_msg(m6.data(), m6.size());
+        CHECK_EQ_S(g_last_turn_road, "Đích đến", "Arrive fallback label");
     }
 
     if (g_fail) {

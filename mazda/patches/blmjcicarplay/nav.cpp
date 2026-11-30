@@ -36,7 +36,8 @@
 //   +0x340 u32       junctionType            (0=intersection, 1=ROUNDABOUT)
 //   +0x344 s16       junctionElementAngle    ([BUILD-19] DEAD: nonzero on 0/57 captured roundabouts — do NOT use)
 //   +0x346 s16       junctionElementExitAngle ([BUILD-19] REAL chosen-exit bearing; signed deg, 0=straight neg=L pos=R)
-// GUIDANCE (0x8058, 1628B): +0x34c u32 distToNextManeuver (METERS, counts down);
+// GUIDANCE (0x8058, 1628B): +0x2c char[256] currRoadName (+0x12c u16 len, iAP2 TLV 0x0002);
+//   +0x34c u32 distToNextManeuver (METERS, counts down);
 //   +0x458 u16 maneuverList[0] = imminent burst-index (iAP2 TLV 0x000D); +0x656 u16 maneuverList count.
 //
 // maneuverType IS the standard Apple iAP2 / CPManeuverType enum (ground-truth on
@@ -76,6 +77,8 @@ constexpr int      kJunctionAngleOff = 0x346; // [BUILD-19] s16 junctionElementE
                                               // bearing (signed deg, 0=straight neg=L pos=R). disasm-proven
                                               // (builder 0x39a74: ldrh [r5,#0x36]->0x346). 0x344 is DEAD
                                               // (junctionElementAngle: nonzero on 0/57 captured roundabouts).
+constexpr int      kGuidanceCurrRoadOff = 0x2c;  // char[256] currRoadName (iAP2 TLV 0x0002, disasm-proven @0x3a320)
+constexpr int      kGuidanceCurrRoadMax = 256;
 constexpr int      kGuidanceDistOff = 0x34c;  // u32 distToNextManeuver, METERS
 // [BUILD-19] iAP2 active MANEUVER_LIST (TLV 0x000D) decoded into the 0x8058 guidance msg = Apple's
 // authoritative imminent pointer. maneuverList[0] (u16 burst-index of the next maneuver) @0x458, list
@@ -102,6 +105,10 @@ uint32_t g_disp_side   = SIDE_NONE;
 int32_t  g_disp_angle  = 0;
 int32_t  g_disp_number = 0;
 char     g_disp_road[256] = {0};
+// Latched current road name from 0x8058 guidance (+0x2c, iAP2 TLV 0x0002).
+// iAP2 sends delta updates so distance-only ticks omit currRoadName (zeroed by
+// ipoddev_full_auth); latch non-empty updates and clear on nav_request_reset().
+char     g_curr_road[256] = {0};
 // last emitted (dedup)
 uint32_t g_emit_event  = 0xffffffff;
 uint32_t g_emit_side   = 0xffffffff;
@@ -487,18 +494,87 @@ int select_by_head(uint32_t head)
     return -1;
 }
 
+bool has_visible_text(const char *s)
+{
+    if (!s) return false;
+    for (const unsigned char *p = reinterpret_cast<const unsigned char *>(s); *p; ++p) {
+        if (*p > 0x20u && *p != 0x7Fu) return true;
+    }
+    return false;
+}
+
+// Last-resort short strip label when afterManeuverRoadName, maneuverDesc, and
+// guidance currRoadName are all empty (e.g. unnamed alley/ramp on route start).
+const char *fallback_maneuver_label(const Maneuver &mv, char *buf, size_t cap)
+{
+    switch (mv.event) {
+    case EV_TURN:
+        if (mv.side == SIDE_LEFT)  return "Rẽ trái";
+        if (mv.side == SIDE_RIGHT) return "Rẽ phải";
+        return "Đi thẳng";
+    case EV_SHARP:
+        if (mv.side == SIDE_LEFT)  return "Rẽ gắt trái";
+        if (mv.side == SIDE_RIGHT) return "Rẽ gắt phải";
+        return "Đi thẳng";
+    case EV_SLIGHT:
+        if (mv.side == SIDE_LEFT)  return "Chếch trái";
+        if (mv.side == SIDE_RIGHT) return "Chếch phải";
+        return "Đi thẳng";
+    case EV_FORK:
+        if (mv.side == SIDE_LEFT)  return "Giữ bên trái";
+        if (mv.side == SIDE_RIGHT) return "Giữ bên phải";
+        return "Đi thẳng";
+    case EV_MERGE:
+        if (mv.side == SIDE_LEFT)  return "Nhập làn trái";
+        if (mv.side == SIDE_RIGHT) return "Nhập làn phải";
+        return "Nhập làn";
+    case EV_OFF_RAMP:
+        if (mv.side == SIDE_LEFT)  return "Lối ra trái";
+        if (mv.side == SIDE_RIGHT) return "Lối ra phải";
+        return "Lối ra";
+    case EV_ON_RAMP:
+        if (mv.side == SIDE_LEFT)  return "Đường dẫn trái";
+        if (mv.side == SIDE_RIGHT) return "Đường dẫn phải";
+        return "Đường dẫn";
+    case EV_UTURN:
+        return "Quay đầu";
+    case EV_ROUNDABOUT:
+        if (mv.number >= 1 && mv.number <= 19 && buf && cap > 0) {
+            snprintf(buf, cap, "Vòng xuyến ra %d", static_cast<int>(mv.number));
+            return buf;
+        }
+        return "Vòng xuyến";
+    case EV_DEST:
+        return "Đích đến";
+    case EV_FERRY:
+        return "Phà";
+    default:
+        return "Đi thẳng";
+    }
+}
+
 // [BUILD-19] Latch + emit the chosen buffered maneuver (sel = a g_buf index from select_by_head).
 // Selection is decided by the caller from the guidance maneuverList head; this only paints + dedups.
 void emit_selection(int sel)
 {
     if (sel < 0 || sel >= g_buf_count) return;
     const BufManeuver &im = g_buf[sel];
-    // Road = THIS maneuver's OWN afterManeuverRoadName. Do NOT borrow the next maneuver's road when
-    // empty — that painted a LATER maneuver's road ("ten duong sai"). Empty road -> blank.
-    // [2026-06-13 #2] No afterManeuverRoadName (Apple leaves it empty for many turns) -> fall back to
-    // the maneuver DESC ("Rẽ trái"/"Rẽ phải"/"Vòng ngược lại") so the strip shows the turn text
-    // instead of going blank (we removed the old "borrow the next maneuver's road" hack).
-    const char *road = im.road[0] ? im.road : im.desc;
+    // Street-strip fallback chain (never borrow a LATER maneuver's road):
+    //   1. im.road     — afterManeuverRoadName (0x8059 +0x12c)
+    //   2. im.desc     — maneuverDesc instruction text (0x8059 +0x24)
+    //   3. g_curr_road — latched currRoadName from 0x8058 guidance (+0x2c)
+    //   4. short maneuver label derived from im.mv (when all three are blank)
+    char fb_label[64];
+    const char *road = nullptr;
+    if (has_visible_text(im.road)) {
+        road = im.road;
+    } else if (has_visible_text(im.desc)) {
+        road = im.desc;
+    } else if (has_visible_text(g_curr_road)) {
+        road = g_curr_road;
+    } else {
+        road = fallback_maneuver_label(im.mv, fb_label, sizeof(fb_label));
+    }
 
     g_disp_event  = im.mv.event;
     g_disp_side   = im.mv.side;
@@ -558,6 +634,7 @@ extern "C" void nav_on_devmgr_msg(const void *msgp, long n)
         g_emit_event = 0xffffffff; g_emit_side = 0xffffffff;
         g_emit_angle = 0x7fffffff; g_emit_number = 0x7fffffff;
         g_emit_road[0] = '\0';
+        g_curr_road[0] = '\0';
     }
 
     if (mt == kMtManeuver) {
@@ -655,6 +732,20 @@ extern "C" void nav_on_devmgr_msg(const void *msgp, long n)
         }
 
     } else if (mt == kMtGuidance) {
+        // Latch current road name from 0x8058 (+0x2c, iAP2 TLV 0x0002). iAP2 sends
+        // delta updates so distance-only ticks leave +0x2c empty; only overwrite when
+        // non-empty text arrives so the fallback stays warm across countdown ticks.
+        bool curr_road_updated = false;
+        if (n > kGuidanceCurrRoadOff) {
+            char curr_road[kGuidanceCurrRoadMax];
+            read_str(b, n, kGuidanceCurrRoadOff, curr_road, sizeof(curr_road));
+            if (has_visible_text(curr_road) && strcmp(curr_road, g_curr_road) != 0) {
+                strncpy(g_curr_road, curr_road, sizeof(g_curr_road) - 1);
+                g_curr_road[sizeof(g_curr_road) - 1] = '\0';
+                curr_road_updated = true;
+                LOGD("nav GUIDE currRoad=\"%s\"", g_curr_road);
+            }
+        }
         // [BUILD-19] Imminent = Apple's active maneuverList[0] (iAP2 TLV 0x000D) carried in THIS guidance
         // msg — the authoritative "next maneuver" burst-index (disasm-proven @0x458, count @0x656). This
         // REPLACES the old content-anchor + dist-jump advance (which matched the dist-oracle only ~45-49%
@@ -677,6 +768,9 @@ extern "C" void nav_on_devmgr_msg(const void *msgp, long n)
             g_last_head_valid = false;
             LOGD("nav GUIDE bootstrap sel=0 (maneuverList cnt=0, buf=%d)", g_buf_count);
             emit_selection(0);
+        } else if (curr_road_updated && g_last_head_valid) {
+            int sel = select_by_head(g_last_head);
+            if (sel >= 0) emit_selection(sel);
         }
         // Distance readout (independent of selection).
         if (n >= kGuidanceDistOff + 4) {
