@@ -45,6 +45,18 @@ inline std::FILE *carplay_bounded_log_sink(void)
     return f;
 }
 
+inline void carplay_truncate_log(void)
+{
+    std::FILE *f = g_logf;
+    if (!f) return;
+    flockfile(f);
+    std::fflush(f);
+    const int fd = fileno(f);
+    if (fd >= 0) (void)!ftruncate(fd, 0);
+    std::rewind(f);
+    funlockfile(f);
+}
+
 #define LIBPATCH_NAME     "blmjcicarplay"
 #define LIBPATCH_LOG_SINK (carplay_bounded_log_sink())
 #include "common/log.h"

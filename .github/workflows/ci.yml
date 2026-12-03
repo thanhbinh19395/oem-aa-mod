@@ -94,51 +94,35 @@ jobs:
           fi
           "$gpp" --version | head -1
 
-      - name: Build (release + debug)
-        run: make -C mazda -j"$(nproc)" all
+      - name: Build unified release
+        run: make -C mazda -j"$(nproc)" release
 
-      - name: Stage USB installer packages
-        run: |
-          make -C mazda installer
-          make -C mazda installer-debug
+      - name: Stage USB installer package
+        run: make -C mazda installer
 
-      - name: Package release + debug USB archives
+      - name: Package USB installer archive
         run: |
           set -euo pipefail
           VERSION="$(git rev-parse --short HEAD)"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
-          mkdir -p dist staging/release staging/debug
+          mkdir -p dist staging/release
 
-          # Packaging: two self-contained USB installer archives
-          # (Release and Debug). After unzipping, users can run make_usb.sh
-          # or copy the contents directly onto their FAT32 USB drive.
-          for cfg in release debug; do
-            case "$cfg" in
-              release)
-                name="oem-aa-mod-${VERSION}"
-                src_dir="mazda/build/installer"
-                stage="staging/release/${name}"
-                ;;
-              debug)
-                name="oem-aa-mod-${VERSION}-debug"
-                src_dir="mazda/build/installer-debug"
-                stage="staging/debug/${name}"
-                ;;
-            esac
-            mkdir -p "$stage"
-            cp -r "$src_dir"/. "$stage/"
+          name="oem-aa-mod-${VERSION}"
+          src_dir="mazda/build/installer"
+          stage="staging/release/${name}"
+          mkdir -p "$stage"
+          cp -r "$src_dir"/. "$stage/"
 
-            # Catch a build that "succeeds" but links for the wrong target.
-            for so in "$stage"/libpatch-*.so "$stage"/splim_seriald; do
-              if [ -f "$so" ]; then
-                file "$so" | grep -q 'ELF 32-bit.*ARM' || {
-                  echo "::error::$so is not an ARM binary"; exit 1; }
-              fi
-            done
-
-            # Wrapper dir inside the archive avoids a zip-bomb on extract.
-            ( cd "staging/${cfg}" && zip -r "../../dist/${name}.zip" "$name" )
+          # Catch a build that "succeeds" but links for the wrong target.
+          for so in "$stage"/libpatch-*.so "$stage"/splim_seriald; do
+            if [ -f "$so" ]; then
+              file "$so" | grep -q 'ELF 32-bit.*ARM' || {
+                echo "::error::$so is not an ARM binary"; exit 1; }
+            fi
           done
+
+          # Wrapper dir inside the archive avoids a zip-bomb on extract.
+          ( cd "staging/release" && zip -r "../../dist/${name}.zip" "$name" )
 
           ( cd dist && sha256sum ./*.zip > SHA256SUMS )
           echo "--- dist ---"
@@ -148,18 +132,10 @@ jobs:
             unzip -l "$archive"
           done
 
-      - name: Upload release installer (normal)
+      - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: oem-aa-mod-${{ env.VERSION }}
           path: staging/release/
-          retention-days: 14
-          if-no-files-found: error
-
-      - name: Upload debug installer
-        uses: actions/upload-artifact@v4
-        with:
-          name: oem-aa-mod-${{ env.VERSION }}-debug
-          path: staging/debug/
           retention-days: 14
           if-no-files-found: error

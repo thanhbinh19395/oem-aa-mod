@@ -71,46 +71,34 @@ jobs:
           fi
           "$gpp" --version | head -1
 
-      - name: Build (release + debug)
-        run: make -C mazda -j"$(nproc)" all
+      - name: Build unified release
+        run: make -C mazda -j"$(nproc)" release
 
-      - name: Stage USB installer packages
-        run: |
-          make -C mazda installer
-          make -C mazda installer-debug
+      - name: Stage USB installer package
+        run: make -C mazda installer
 
-      - name: Package release + debug USB archives
+      - name: Package USB installer archive
         env:
           TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           mkdir -p dist staging
-          for cfg in release debug; do
-            case "$cfg" in
-              release)
-                name="oem-aa-mod-${TAG}"
-                src_dir="mazda/build/installer"
-                ;;
-              debug)
-                name="oem-aa-mod-${TAG}-debug"
-                src_dir="mazda/build/installer-debug"
-                ;;
-            esac
-            stage="staging/${name}"
-            mkdir -p "$stage"
-            cp -r "$src_dir"/. "$stage/"
+          name="oem-aa-mod-${TAG}"
+          src_dir="mazda/build/installer"
+          stage="staging/${name}"
+          mkdir -p "$stage"
+          cp -r "$src_dir"/. "$stage/"
 
-            # Catch a build that "succeeds" but links for the wrong target.
-            for so in "$stage"/libpatch-*.so "$stage"/splim_seriald; do
-              if [ -f "$so" ]; then
-                file "$so" | grep -q 'ELF 32-bit.*ARM' || {
-                  echo "::error::$so is not an ARM binary"; exit 1; }
-              fi
-            done
-
-            # Wrapper dir inside the archive avoids a zip-bomb on extract.
-            ( cd staging && zip -r "../dist/${name}.zip" "$name" )
+          # Catch a build that "succeeds" but links for the wrong target.
+          for so in "$stage"/libpatch-*.so "$stage"/splim_seriald; do
+            if [ -f "$so" ]; then
+              file "$so" | grep -q 'ELF 32-bit.*ARM' || {
+                echo "::error::$so is not an ARM binary"; exit 1; }
+            fi
           done
+
+          # Wrapper dir inside the archive avoids a zip-bomb on extract.
+          ( cd staging && zip -r "../dist/${name}.zip" "$name" )
 
           ( cd dist && sha256sum ./*.zip > SHA256SUMS )
           echo "--- dist ---"

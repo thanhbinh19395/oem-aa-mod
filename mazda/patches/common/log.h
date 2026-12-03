@@ -12,17 +12,19 @@
 //   [libpatch-blmjciaapa][TOUCH][V]  verbose
 //   [libpatch-svcjcinavi][MERGE][D]  debug
 //
-// Levels are compile-time-gated by LOG_LEVEL: anything below the
-// threshold expands to an `if (false)` guard so the format string is
-// still type-checked but never executed. The Makefile passes -DDEBUG
-// for debug and -DNDEBUG for release; we key off those (debug =>
-// VERBOSE, release => ERROR).
+// Levels are runtime-gated by an atomic threshold (defaulting to
+// LOG_LEVEL_ERROR in normal operation and switched to LOG_LEVEL_VERBOSE
+// at runtime when debug mode is enabled). The cold formatting path lives
+// out-of-line so disabled call sites compile to a single relaxed atomic
+// load + unlikely branch with zero argument evaluation or I-cache bloat.
 
 #ifndef LIBPATCH_COMMON_LOG_H
 #define LIBPATCH_COMMON_LOG_H
 
-#include <stdint.h>
+#include <atomic>
+#include <cstdarg>
 #include <cstdio>
+#include <stdint.h>
 
 // Library name woven into every line. A patch's local log.h defines
 // this before including; fall back to a neutral label otherwise.
@@ -34,7 +36,8 @@
 // into the device log for most services). A patch whose stderr is NOT
 // captured — e.g. blmjcicarplay, whose jciCARPLAY stderr is swallowed by
 // syslog-ng — defines this before including to redirect to its own FILE*
-// (e.g. `(g_logf ? g_logf : stderr)`). Evaluated at each call site.
+// (e.g. `(g_logf ? g_logf : stderr)`). Evaluated only when a line passes
+// the runtime level check.
 #ifndef LIBPATCH_LOG_SINK
 #  define LIBPATCH_LOG_SINK stderr
 #endif
@@ -47,12 +50,36 @@
 #define LOG_LEVEL_SILENT   5
 
 #ifndef LOG_LEVEL
-#  ifdef NDEBUG
-#    define LOG_LEVEL LOG_LEVEL_ERROR
-#  else
-#    define LOG_LEVEL LOG_LEVEL_VERBOSE
-#  endif
+#  define LOG_LEVEL_DEFAULT LOG_LEVEL_ERROR
+#else
+#  define LOG_LEVEL_DEFAULT LOG_LEVEL
 #endif
+
+// Process-wide (per-DSO) runtime log level. Function-local static in an
+// inline function has vague linkage so all TUs in one .so share one atomic.
+inline std::atomic<uint8_t> &libpatch_runtime_log_level_ref(void)
+{
+    static std::atomic<uint8_t> s_level(static_cast<uint8_t>(LOG_LEVEL_DEFAULT));
+    return s_level;
+}
+
+inline uint8_t libpatch_runtime_log_level(void)
+{
+    return libpatch_runtime_log_level_ref().load(std::memory_order_relaxed);
+}
+
+inline void libpatch_set_runtime_debug(bool enabled)
+{
+    libpatch_runtime_log_level_ref().store(
+        enabled ? static_cast<uint8_t>(LOG_LEVEL_VERBOSE)
+                : static_cast<uint8_t>(LOG_LEVEL_ERROR),
+        std::memory_order_relaxed);
+}
+
+inline bool libpatch_is_debug_enabled(void)
+{
+    return libpatch_runtime_log_level() <= static_cast<uint8_t>(LOG_LEVEL_DEBUG);
+}
 
 // Subsystem tag for this translation unit. Define before including
 // to override; defaults to "CORE" for loader / lifecycle TUs.
@@ -60,59 +87,40 @@
 #  define LOG_TAG "CORE"
 #endif
 
-#define LOG_EMIT(tag, fmt, ...)                                                \
-    do {                                                                       \
-        std::FILE *_lf = (LIBPATCH_LOG_SINK);                                  \
-        std::fprintf(_lf,                                                      \
-                     "[libpatch-" LIBPATCH_NAME "][" LOG_TAG "][" tag "] " fmt "\n", \
-                     ##__VA_ARGS__);                                           \
-        std::fflush(_lf);                                                      \
-    } while (0)
+// Out-of-line cold emitter to keep ARM Cortex-A9 L1 I-cache compact on hot paths.
+inline __attribute__((cold, noinline, format(printf, 3, 4)))
+void libpatch_log_emit_cold(std::FILE *lf, const char *prefix, const char *fmt, ...)
+{
+    if (!lf) lf = stderr;
+    flockfile(lf);
+    std::fputs(prefix, lf);
+    va_list ap;
+    va_start(ap, fmt);
+    std::vfprintf(lf, fmt, ap);
+    va_end(ap);
+    std::fputc('\n', lf);
+    // Line-buffered sinks (_IOLBF) already flush on '\n'; explicit fflush is
+    // only needed for stderr/unconfigured sinks if not line-buffered.
+    if (lf == stderr) std::fflush(lf);
+    funlockfile(lf);
+}
 
-// Keep the format string type-checked even when the level is
-// compiled out. `if (false)` is folded by the compiler at all
-// optimisation levels, so neither the fprintf nor the argument
-// expressions are evaluated at runtime.
-#define LOG_DROP(fmt, ...)                                                     \
+#define LOG_EMIT_IF(lvl, tag, fmt, ...)                                        \
     do {                                                                       \
-        if (false) {                                                           \
-            std::fprintf(stderr,                                               \
-                         "[libpatch-" LIBPATCH_NAME "][" LOG_TAG "] " fmt "\n", \
-                         ##__VA_ARGS__);                                       \
+        if (__builtin_expect(libpatch_runtime_log_level() <= (lvl), 0)) {      \
+            libpatch_log_emit_cold(                                            \
+                (LIBPATCH_LOG_SINK),                                           \
+                "[libpatch-" LIBPATCH_NAME "][" LOG_TAG "][" tag "] ",         \
+                fmt, ##__VA_ARGS__);                                           \
         }                                                                      \
     } while (0)
 
-#if LOG_LEVEL <= LOG_LEVEL_VERBOSE
-#  define LOGV(fmt, ...) LOG_EMIT("V", fmt, ##__VA_ARGS__)
-#else
-#  define LOGV(fmt, ...) LOG_DROP(fmt, ##__VA_ARGS__)
-#endif
-
-#if LOG_LEVEL <= LOG_LEVEL_DEBUG
-#  define LOGD(fmt, ...) LOG_EMIT("D", fmt, ##__VA_ARGS__)
-#else
-#  define LOGD(fmt, ...) LOG_DROP(fmt, ##__VA_ARGS__)
-#endif
-
+#define LOGV(fmt, ...) LOG_EMIT_IF(LOG_LEVEL_VERBOSE,  "V", fmt, ##__VA_ARGS__)
+#define LOGD(fmt, ...) LOG_EMIT_IF(LOG_LEVEL_DEBUG,    "D", fmt, ##__VA_ARGS__)
 // Convenience alias: LOGI maps to LOGD
 #define LOGI(fmt, ...) LOGD(fmt, ##__VA_ARGS__)
-
-#if LOG_LEVEL <= LOG_LEVEL_WARN
-#  define LOGW(fmt, ...) LOG_EMIT("W", fmt, ##__VA_ARGS__)
-#else
-#  define LOGW(fmt, ...) LOG_DROP(fmt, ##__VA_ARGS__)
-#endif
-
-#if LOG_LEVEL <= LOG_LEVEL_ERROR
-#  define LOGE(fmt, ...) LOG_EMIT("E", fmt, ##__VA_ARGS__)
-#else
-#  define LOGE(fmt, ...) LOG_DROP(fmt, ##__VA_ARGS__)
-#endif
-
-#if LOG_LEVEL <= LOG_LEVEL_CRITICAL
-#  define LOGC(fmt, ...) LOG_EMIT("C", fmt, ##__VA_ARGS__)
-#else
-#  define LOGC(fmt, ...) LOG_DROP(fmt, ##__VA_ARGS__)
-#endif
+#define LOGW(fmt, ...) LOG_EMIT_IF(LOG_LEVEL_WARN,     "W", fmt, ##__VA_ARGS__)
+#define LOGE(fmt, ...) LOG_EMIT_IF(LOG_LEVEL_ERROR,    "E", fmt, ##__VA_ARGS__)
+#define LOGC(fmt, ...) LOG_EMIT_IF(LOG_LEVEL_CRITICAL, "C", fmt, ##__VA_ARGS__)
 
 #endif // LIBPATCH_COMMON_LOG_H

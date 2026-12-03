@@ -49,10 +49,22 @@ static std::atomic<uint16_t> g_conn{BLE_HS_CONN_HANDLE_NONE};
 
 static NimBLECharacteristic *g_h50 = nullptr;
 static NimBLECharacteristic *g_cph = nullptr;
+static NimBLECharacteristic *g_cphLog = nullptr;
 static std::atomic<bool>     g_subH50{false};
 static std::atomic<bool>     g_subCph{false};
+static std::atomic<bool>     g_subCphLog{false};
 static std::atomic<uint16_t> g_cphConn{BLE_HS_CONN_HANDLE_NONE};
 static std::atomic<bool>     g_cphForceNotify{false};
+static std::atomic<bool>     g_cphLogCancelReq{false};
+
+struct CphCtrlCmd {
+  uint8_t  op  = 0;
+  uint16_t arg = 0;
+};
+static std::mutex g_cphCmdMutex;
+static CphCtrlCmd g_cphCmdQueue[8];
+static uint8_t    g_cphCmdHead = 0;
+static uint8_t    g_cphCmdTail = 0;
 
 static std::atomic<bool>     g_vmUnsubWatchdogActive{false};
 static std::atomic<uint32_t> g_vmUnsubWatchdogMs{0};
@@ -135,8 +147,9 @@ static std::atomic<uint32_t> g_splimTxCount{0};
 static std::atomic<uint32_t> g_lastSplimMs{0};
 
 static std::atomic<bool>     g_cmuConnected{false};
+static std::atomic<bool>     g_cmuDebugEnabled{false};
 static std::atomic<uint32_t> g_lastCmuRxMs{0};
-static char   g_cmuRxBuf[64];
+static char   g_cmuRxBuf[320];
 static size_t g_cmuRxLen = 0;
 
 static std::atomic<uint8_t>  g_lastEmittedLimit{0};
@@ -558,6 +571,9 @@ struct ServerCB : NimBLEServerCallbacks {
     const uint16_t h = conn.getConnHandle();
     if (h == g_cphConn.load(std::memory_order_acquire)) {
       g_subCph.store(false, std::memory_order_release);
+      if (g_subCphLog.exchange(false, std::memory_order_release)) {
+        g_cphLogCancelReq.store(true, std::memory_order_release);
+      }
       g_cphConn.store(BLE_HS_CONN_HANDLE_NONE, std::memory_order_release);
     }
     if (h == g_conn.load(std::memory_order_acquire)) {
@@ -589,6 +605,16 @@ struct SubscribeCB : NimBLECharacteristicCallbacks {
         }
       }
       debugLogf("[CPH] FFF9 sub=%u handle=%u\n", (unsigned)enabled, (unsigned)h);
+      return;
+    }
+    if (c == g_cphLog) {
+      g_subCphLog.store(enabled, std::memory_order_release);
+      if (enabled) {
+        g_cphConn.store(h, std::memory_order_release);
+      } else {
+        g_cphLogCancelReq.store(true, std::memory_order_release);
+      }
+      debugLogf("[CPH] FFFB sub=%u handle=%u\n", (unsigned)enabled, (unsigned)h);
       return;
     }
 
@@ -631,6 +657,31 @@ struct H50WriteCB : NimBLECharacteristicCallbacks {
     const std::string data = c->getValue();
     debugLogf("[W:9ABC] %u bytes\n", (unsigned)data.size());
     g_rxH50.feed(reinterpret_cast<const uint8_t *>(data.data()), data.size(), h50AesCbc, onH50Frame);
+  }
+};
+
+struct CphCtrlWriteCB : NimBLECharacteristicCallbacks {
+  void onWrite(NimBLECharacteristic *c, NimBLEConnInfo &conn) override {
+    const std::string data = c->getValue();
+    if (data.empty()) return;
+    g_cphConn.store(conn.getConnHandle(), std::memory_order_release);
+    const uint8_t op = static_cast<uint8_t>(data[0]);
+    uint16_t arg = 0;
+    if ((op == 0x01 || op == 0x02) && data.size() >= 2) {
+      arg = static_cast<uint8_t>(data[1]);
+    } else if (op == 0x05 && data.size() >= 3) {
+      arg = static_cast<uint16_t>(static_cast<uint8_t>(data[1]) |
+                                  (static_cast<uint16_t>(static_cast<uint8_t>(data[2])) << 8));
+    } else if (op != 0x04) {
+      return;
+    }
+    std::lock_guard<std::mutex> guard(g_cphCmdMutex);
+    const uint8_t nextTail = static_cast<uint8_t>((g_cphCmdTail + 1u) & 7u);
+    if (nextTail != g_cphCmdHead) {
+      g_cphCmdQueue[g_cphCmdTail].op = op;
+      g_cphCmdQueue[g_cphCmdTail].arg = arg;
+      g_cphCmdTail = nextTail;
+    }
   }
 };
 
@@ -722,10 +773,13 @@ void setup() {
   h50->createCharacteristic("9ABC", writable)->setCallbacks(new H50WriteCB());
   h50->start();
 
-  // CarPlay Helper shared-ACL telemetry service (FFF8 / FFF9: compact 0xA7 frame).
+  // CarPlay Helper shared-ACL telemetry & CMU diagnostics service (FFF8 / FFF9 / FFFA / FFFB).
   NimBLEService *cphSvc = server->createService("FFF8");
   g_cph = cphSvc->createCharacteristic("FFF9", NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
   g_cph->setCallbacks(new SubscribeCB());
+  cphSvc->createCharacteristic("FFFA", writable)->setCallbacks(new CphCtrlWriteCB());
+  g_cphLog = cphSvc->createCharacteristic("FFFB", NIMBLE_PROPERTY::NOTIFY);
+  g_cphLog->setCallbacks(new SubscribeCB());
   {
     vmhud::CphTelemetryState initSt{};
     g_lastCphWireLen = vmhud::encodeCphFrame(initSt, g_lastCphWire);
@@ -737,6 +791,90 @@ void setup() {
   applyAdvertising();
   rgbLedUpdate(vmhud::RgbConnState(false, false, false), millis());
   g_nextAlertId = (esp_random() & 0x0FFFFFFFu) | 1u;
+}
+
+static void notifyCphLog(const uint8_t *buf, size_t len) {
+  if (!g_cphLog || !g_subCphLog.load(std::memory_order_acquire)) return;
+  const uint16_t h = g_cphConn.load(std::memory_order_acquire);
+  if (h == BLE_HS_CONN_HANDLE_NONE) return;
+  g_cphLog->notify(buf, len, h);
+}
+
+static void notifyCphLogError(uint8_t errCode) {
+  const uint8_t pkt[2] = {0x13u, errCode};
+  notifyCphLog(pkt, sizeof(pkt));
+}
+
+static int b64Val(char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static size_t decodeBase64Chunk(const char *src, uint8_t *dst, size_t dstCap) {
+  size_t out = 0;
+  uint32_t acc = 0;
+  int bits = 0;
+  for (size_t i = 0; src[i] != '\0'; ++i) {
+    if (src[i] == '=') break;
+    const int v = b64Val(src[i]);
+    if (v < 0) continue;
+    acc = (acc << 6) | static_cast<uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (out < dstCap) {
+        dst[out++] = static_cast<uint8_t>((acc >> bits) & 0xFFu);
+      }
+    }
+  }
+  return out;
+}
+
+static void processCphCommands() {
+  if (g_cphLogCancelReq.exchange(false, std::memory_order_acquire)) {
+    static const char kCancel[] = "LOGCANCEL\n";
+    serialWriteLine(kCancel, sizeof(kCancel) - 1u);
+  }
+  while (true) {
+    CphCtrlCmd cmd{};
+    {
+      std::lock_guard<std::mutex> guard(g_cphCmdMutex);
+      if (g_cphCmdHead == g_cphCmdTail) break;
+      cmd = g_cphCmdQueue[g_cphCmdHead];
+      g_cphCmdHead = static_cast<uint8_t>((g_cphCmdHead + 1u) & 7u);
+    }
+    const bool cmuUp = g_cmuConnected.load(std::memory_order_relaxed);
+    if (cmd.op == 0x01) {
+      if (!cmuUp) {
+        notifyCphLogError(1u);
+        continue;
+      }
+      const char *line = cmd.arg ? "DBG 1\n" : "DBG 0\n";
+      serialWriteLine(line, 6u);
+    } else if (cmd.op == 0x02) {
+      if (!cmuUp) {
+        notifyCphLogError(1u);
+        continue;
+      }
+      const char *line = "LOGPULL all\n";
+      if (cmd.arg == 1u) line = "LOGPULL bridge\n";
+      else if (cmd.arg == 2u) line = "LOGPULL serial\n";
+      serialWriteLine(line, strlen(line));
+    } else if (cmd.op == 0x04) {
+      static const char kCancel[] = "LOGCANCEL\n";
+      serialWriteLine(kCancel, sizeof(kCancel) - 1u);
+    } else if (cmd.op == 0x05) {
+      char ack[24];
+      int n = snprintf(ack, sizeof(ack), "LOGACK %u\n", (unsigned)cmd.arg);
+      if (n > 0 && (size_t)n < sizeof(ack)) {
+        serialWriteLine(ack, (size_t)n);
+      }
+    }
+  }
 }
 
 static void processCmuSerial() {
@@ -755,6 +893,46 @@ static void processCmuSerial() {
           g_displayDirty.store(true, std::memory_order_relaxed);
           debugLogf("[CMU] splim service connected: %s\n", g_cmuRxBuf);
         }
+        const char *msg = g_cmuRxBuf + 4;
+        if (strncmp(msg, "HB DBG=", 7) == 0) {
+          g_cmuDebugEnabled.store(msg[7] == '1', std::memory_order_relaxed);
+        } else if (strncmp(msg, "LOGB ", 5) == 0) {
+          const uint32_t total = static_cast<uint32_t>(strtoul(msg + 5, nullptr, 10));
+          const uint8_t pkt[5] = {
+              0x10u,
+              static_cast<uint8_t>(total & 0xFFu),
+              static_cast<uint8_t>((total >> 8) & 0xFFu),
+              static_cast<uint8_t>((total >> 16) & 0xFFu),
+              static_cast<uint8_t>((total >> 24) & 0xFFu),
+          };
+          notifyCphLog(pkt, sizeof(pkt));
+        } else if (strncmp(msg, "LOGD ", 5) == 0) {
+          char *sp = nullptr;
+          const uint16_t seq = static_cast<uint16_t>(strtoul(msg + 5, &sp, 10));
+          if (sp && *sp == ' ') {
+            static uint8_t pkt[3 + 184];
+            pkt[0] = 0x11u;
+            pkt[1] = static_cast<uint8_t>(seq & 0xFFu);
+            pkt[2] = static_cast<uint8_t>((seq >> 8) & 0xFFu);
+            const size_t rawLen = decodeBase64Chunk(sp + 1, pkt + 3, 184u);
+            if (rawLen > 0) {
+              notifyCphLog(pkt, 3u + rawLen);
+            }
+          }
+        } else if (strncmp(msg, "LOGE ", 5) == 0) {
+          const uint32_t crc = static_cast<uint32_t>(strtoul(msg + 5, nullptr, 16));
+          const uint8_t pkt[5] = {
+              0x12u,
+              static_cast<uint8_t>(crc & 0xFFu),
+              static_cast<uint8_t>((crc >> 8) & 0xFFu),
+              static_cast<uint8_t>((crc >> 16) & 0xFFu),
+              static_cast<uint8_t>((crc >> 24) & 0xFFu),
+          };
+          notifyCphLog(pkt, sizeof(pkt));
+        } else if (strncmp(msg, "LOGERR ", 7) == 0) {
+          const uint8_t errCode = static_cast<uint8_t>(strtoul(msg + 7, nullptr, 10));
+          notifyCphLogError(errCode);
+        }
       }
       g_cmuRxLen = 0;
     } else if (g_cmuRxLen + 1 < sizeof(g_cmuRxBuf)) {
@@ -770,10 +948,12 @@ void loop() {
   const uint8_t lim = g_postedLimit.load(std::memory_order_acquire);
 
   processCmuSerial();
+  processCphCommands();
 
   if (g_cmuConnected.load(std::memory_order_relaxed) &&
       elapsedSince(now, g_lastCmuRxMs.load(std::memory_order_relaxed)) > 4500u) {
     g_cmuConnected.store(false, std::memory_order_relaxed);
+    g_cmuDebugEnabled.store(false, std::memory_order_relaxed);
     g_displayDirty.store(true, std::memory_order_relaxed);
     debugLogf("[CMU] splim service disconnected (timeout)\n");
   }
@@ -933,6 +1113,7 @@ void loop() {
     vmhud::CphTelemetryState cphSt{};
     cphSt.vietmapConnected = vmActive;
     cphSt.cmuConnected = g_cmuConnected.load(std::memory_order_relaxed);
+    cphSt.cmuDebugEnabled = cphSt.cmuConnected && g_cmuDebugEnabled.load(std::memory_order_relaxed);
 
     if (vmActive) {
       cphSt.overspeed = false;

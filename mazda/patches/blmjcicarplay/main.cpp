@@ -149,6 +149,18 @@ static void on_load(void)
     // child processes (e.g. splim_seriald); line-buffered so tail -f sees lines live.
     g_logf = std::fopen("/tmp/carplay_bridge.log", "ae");
     if (g_logf) std::setvbuf(g_logf, nullptr, _IOLBF, 0);
+    // One-time startup check for runtime debug flag (pushed via @vmhud_hud 'D'/'d'
+    // thereafter — zero steady-state polling).
+    {
+        int dfd = open("/tmp/vmhud_debug", O_RDONLY | O_CLOEXEC);
+        if (dfd >= 0) {
+            char c = '0';
+            if (read(dfd, &c, 1) == 1 && c == '1') {
+                libpatch_set_runtime_debug(true);
+            }
+            close(dfd);
+        }
+    }
     install_fatal_handler();
 
     // Read libpatch-carplay.conf (sibling of this .so, e.g.

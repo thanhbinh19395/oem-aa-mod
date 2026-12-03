@@ -375,11 +375,10 @@ void msg_tap(int msqid, const void *msgp, ssize_t n)
     // Decode maneuver -> HUD (passive read of the received buffer).
     nav_on_devmgr_msg(msgp, (long)n);
 
-#ifndef NDEBUG
-    if (mt == 0x8059 || mt == 0x8058) {
+    if (__builtin_expect(libpatch_is_debug_enabled(), 0) &&
+        (mt == 0x8059 || mt == 0x8058)) {
         LOGD("[CP-NAV] msgrcv n=0x%lx mtype=0x%x", (long)n, (unsigned)mt);
     }
-#endif
 }
 
 } // namespace

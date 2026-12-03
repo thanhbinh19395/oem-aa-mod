@@ -21,12 +21,14 @@ static constexpr uint8_t kCphFlagVietMapConn = 0x01;
 static constexpr uint8_t kCphFlagOverspeed   = 0x02;
 static constexpr uint8_t kCphFlagNavActive   = 0x04;
 static constexpr uint8_t kCphFlagCmuConn     = 0x08;
+static constexpr uint8_t kCphFlagCmuDebug    = 0x10;
 
 struct CphTelemetryState {
   bool     vietmapConnected   = false;
   bool     overspeed          = false;
   bool     navActive          = false;
   bool     cmuConnected       = false;
+  bool     cmuDebugEnabled    = false;
   uint8_t  postedSpeedLimit   = 0;  // 5..200 km/h, 0 = none
   uint8_t  currentSpeed       = 0;  // 0..255 km/h clamped
   uint8_t  upcomingSpeedLimit = 0;  // 5..200 km/h, 0 = none
@@ -41,6 +43,7 @@ inline bool operator==(const CphTelemetryState &a, const CphTelemetryState &b) {
          a.overspeed          == b.overspeed          &&
          a.navActive          == b.navActive          &&
          a.cmuConnected       == b.cmuConnected       &&
+         a.cmuDebugEnabled    == b.cmuDebugEnabled    &&
          a.postedSpeedLimit   == b.postedSpeedLimit   &&
          a.currentSpeed       == b.currentSpeed       &&
          a.upcomingSpeedLimit == b.upcomingSpeedLimit &&
@@ -97,6 +100,7 @@ inline size_t encodeCphFrame(const CphTelemetryState &st, uint8_t out[kCphMaxFra
   if (st.overspeed)        flags |= kCphFlagOverspeed;
   if (st.navActive)        flags |= kCphFlagNavActive;
   if (st.cmuConnected)     flags |= kCphFlagCmuConn;
+  if (st.cmuDebugEnabled)  flags |= kCphFlagCmuDebug;
 
   size_t textLen = 0;
   if (st.vietmapConnected) {
@@ -144,6 +148,7 @@ inline bool decodeCphFrame(const uint8_t *buf, size_t len, CphTelemetryState &ou
   out.overspeed          = (buf[2] & kCphFlagOverspeed) != 0;
   out.navActive          = (buf[2] & kCphFlagNavActive) != 0;
   out.cmuConnected       = (buf[2] & kCphFlagCmuConn) != 0;
+  out.cmuDebugEnabled    = (buf[2] & kCphFlagCmuDebug) != 0;
   out.postedSpeedLimit   = buf[3];
   out.currentSpeed       = buf[4];
   out.upcomingSpeedLimit = buf[5];
@@ -205,6 +210,8 @@ inline bool quantizeOverlayMeterText(const char *txt, uint16_t &outBucket) {
 inline bool isCphSemanticChange(const CphTelemetryState &prev,
                                 const CphTelemetryState &curr) {
   if (prev.vietmapConnected   != curr.vietmapConnected)   return true;
+  if (prev.cmuConnected       != curr.cmuConnected)       return true;
+  if (prev.cmuDebugEnabled    != curr.cmuDebugEnabled)    return true;
   if (prev.postedSpeedLimit   != curr.postedSpeedLimit)   return true;
   if (prev.upcomingSpeedLimit != curr.upcomingSpeedLimit) return true;
   if (prev.activeSignCode     != curr.activeSignCode)     return true;

@@ -592,13 +592,13 @@ bool send_one(const NaviSnapshot &cur,
             icon = kTurnIcons[cur.turn_event][side_idx];
         }
 
-#ifdef DEBUG
-        // Debug aid: in debug builds, when our mapping produced no glyph for a REAL
+        // Debug aid: when runtime debug is enabled and our mapping produced no glyph for a REAL
         // maneuver (turn_event != 0), hijack the street strip to show the raw codes so
         // an observer can record + extend the table.
         // DO NOT hijack when turn_event == 0 (idle / no maneuver / blankSnap), which
         // overwrites real road names or pollutes the display with "EV=0 S=0 A=0".
-        if (icon == 0 && cur.turn_event != 0) {
+        if (__builtin_expect(libpatch_is_debug_enabled(), 0) &&
+            icon == 0 && cur.turn_event != 0) {
             snprintf(road_buf, sizeof(road_buf), "EV=%u S=%u A=%d",
                      static_cast<unsigned>(cur.turn_event),
                      static_cast<unsigned>(cur.turn_side),
@@ -613,7 +613,6 @@ bool send_one(const NaviSnapshot &cur,
             icon = MazdaIcon::HUD_STRAIGHT;
             // Msg2 is sent below on (distance_changed || splim_changed || force), already true here.
         }
-#endif
 
         // [4.3] never emit unit=0 with a live maneuver; keep unit=0 when blank
         // (icon==0, e.g. speed-limit-only mode). [4.5] clamp distance to uint16
@@ -791,12 +790,28 @@ void *splim_ticker_main(void *)
             bool woke = false;
             if (pr > 0 && (pfd.revents & POLLIN)) {
                 char drain[32];
-                while (::recv(wake_fd, drain, sizeof(drain), MSG_DONTWAIT) > 0) {
-                    // Coalesce burst wakeups into a single sender pass.
+                ssize_t rn;
+                bool telemetry_wake = false;
+                while ((rn = ::recv(wake_fd, drain, sizeof(drain), MSG_DONTWAIT)) > 0) {
+                    // Coalesce burst wakeups; handle in-band 1-byte debug toggles
+                    // ('D' = debug ON, 'd' = debug OFF + auto-truncate log).
+                    for (ssize_t i = 0; i < rn; ++i) {
+                        if (drain[i] == 'D') {
+                            libpatch_set_runtime_debug(true);
+                            LOGD("=== runtime debug ENABLED ===");
+                        } else if (drain[i] == 'd') {
+                            libpatch_set_runtime_debug(false);
+                            carplay_truncate_log();
+                        } else {
+                            telemetry_wake = true;
+                        }
+                    }
                 }
-                g_splim_ipc_seen.store(true, std::memory_order_relaxed);
-                g_splim_ipc_seq.fetch_add(1, std::memory_order_release);
-                woke = true;
+                if (telemetry_wake) {
+                    g_splim_ipc_seen.store(true, std::memory_order_relaxed);
+                    g_splim_ipc_seq.fetch_add(1, std::memory_order_release);
+                    woke = true;
+                }
             }
             if (pr < 0 && errno == EINTR) continue;
             // Always fire the 2Hz keepalive tick every 500 ms even when frequent

@@ -13,12 +13,9 @@
 #
 # Targets:
 #   make                -> all release libs (default)
-#   make debug          -> all debug libs
 #   make release        -> all release libs
-#   make all            -> debug + release
-#   make <name>         -> release lib for one patch (e.g. `make blmjciaapa`)
-#   make <name>-debug   -> debug   lib for one patch (e.g. `make blmjciaapa-debug`)
-#   make splim_seriald  -> build the USB serial → /data_persist/splim daemon
+#   make <name>         -> release lib for one patch (e.g. `make blmjcicarplay`)
+#   make splim_seriald  -> build the USB serial → /tmp/splim daemon
 #   make installer      -> stage a ready-to-copy USB payload in build/installer/
 #   make clean          -> wipe build/
 
@@ -38,7 +35,7 @@ PATCHES := blmjciaapa svcjcinavi aap_service blmjcicarplay svcjcimmui
 # blmjcicarplay has no per-patch defines: former build-time feature switches
 # are now RUNTIME keys in libpatch-carplay.conf (carplay_speed_limit, carplay_vn_normalize)
 # — one binary, configured on-device.
-# Diagnostic dumps ([CP-NAV], [CP-MSG]) and HUD turn debug overlays are active in debug builds (-DDEBUG).
+# Diagnostic dumps ([CP-NAV], [CP-MSG]) and HUD turn debug overlays are toggled at runtime via CarPlay Helper.
 
 # pkg-config wrapper pointed at the device's sysroot so it resolves
 # against the cross-compiled .pc files (not the host's). Same pattern
@@ -106,11 +103,8 @@ COMMON_LDFLAGS  := --sysroot=$(SYSROOT) -shared \
                    -lpthread -ldl \
                    $(PKG_LIBS)
 
-# Debug: no optimization, full debug info, no LTO so symbols/inlining are sane.
-DEBUG_CXXFLAGS   := $(COMMON_CXXFLAGS) -O0 -g3 -DDEBUG
-DEBUG_LDFLAGS    := $(COMMON_LDFLAGS)
-
-# Release: -O3 with LTO across translation units, dead-section GC, stripped.
+# Single optimized build: -O3 with LTO across translation units, dead-section GC, stripped.
+# Runtime debug logging is toggled on-device via CarPlay Helper without a separate debug build.
 RELEASE_CXXFLAGS := $(COMMON_CXXFLAGS) -O3 -DNDEBUG \
                     -ffunction-sections -fdata-sections \
                     -flto
@@ -118,35 +112,26 @@ RELEASE_LDFLAGS  := $(COMMON_LDFLAGS) -O3 -flto \
                     -Wl,--gc-sections -Wl,-s
 
 BUILD_DIR   := build
-DEBUG_DIR   := $(BUILD_DIR)/debug
 RELEASE_DIR := $(BUILD_DIR)/release
 
-# Per-patch derived names: build/<cfg>/libpatch-<name>.so
-DEBUG_LIBS   := $(addprefix $(DEBUG_DIR)/libpatch-,$(addsuffix .so,$(PATCHES)))
+# Per-patch derived names: build/release/libpatch-<name>.so
 RELEASE_LIBS := $(addprefix $(RELEASE_DIR)/libpatch-,$(addsuffix .so,$(PATCHES)))
 
-.PHONY: all debug release installer clean $(PATCHES) $(addsuffix -debug,$(PATCHES))
+.PHONY: all release installer clean $(PATCHES)
 .DEFAULT_GOAL := release
 
-all: debug release
-debug: $(DEBUG_LIBS)
+all: release
 release: $(RELEASE_LIBS)
 
 # Convenience aliases:
-#   `make blmjciaapa`        -> build/release/libpatch-blmjciaapa.so
-#   `make blmjciaapa-debug`  -> build/debug/libpatch-blmjciaapa.so
+#   `make blmjcicarplay` -> build/release/libpatch-blmjcicarplay.so
 $(PATCHES): %: $(RELEASE_DIR)/libpatch-%.so
-$(addsuffix -debug,$(PATCHES)): %-debug: $(DEBUG_DIR)/libpatch-%.so
 
-# Object-file pattern rules: mirror the patches/ tree under build/<cfg>/.
+# Object-file pattern rules: mirror the patches/ tree under build/release/.
 #   build/release/<patch>/foo.o  <-  patches/<patch>/foo.cpp
 # $(PATCH_CXXFLAGS) is a target-specific variable set per-patch in
 # gen_patch_rules (defaults empty). It carries CXXFLAGS_<name> so a single
 # patch can add its own defines without affecting the others.
-$(DEBUG_DIR)/%.o: patches/%.cpp
-	@mkdir -p $(@D)
-	$(CXX) -MD $(DEBUG_CXXFLAGS) $(PATCH_CXXFLAGS) -c $< -o $@
-
 $(RELEASE_DIR)/%.o: patches/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) -MD $(RELEASE_CXXFLAGS) $(PATCH_CXXFLAGS) -c $< -o $@
@@ -159,21 +144,16 @@ $(RELEASE_DIR)/%.o: patches/%.cpp
 # directory still means appending its name to $(PATCHES) above.
 define gen_patch_rules
 SRCS_$(1)         := $$(shell find patches/$(1) -name '*.cpp' -type f)
-DEBUG_OBJS_$(1)   := $$(patsubst patches/$(1)/%.cpp,$(DEBUG_DIR)/$(1)/%.o,$$(SRCS_$(1)))
 RELEASE_OBJS_$(1) := $$(patsubst patches/$(1)/%.cpp,$(RELEASE_DIR)/$(1)/%.o,$$(SRCS_$(1)))
 
-# Apply this patch's per-patch flags to all of its objects (both configs).
+# Apply this patch's per-patch flags to all of its objects.
 # CXXFLAGS_$(1) is empty for patches that don't define one, so this is a no-op
 # for them.
-$$(DEBUG_OBJS_$(1)) $$(RELEASE_OBJS_$(1)): PATCH_CXXFLAGS := $$(CXXFLAGS_$(1))
-
-$(DEBUG_DIR)/libpatch-$(1).so: $$(DEBUG_OBJS_$(1))
-	$$(CXX) $$^ $$(DEBUG_LDFLAGS) -Wl,-soname,libpatch-$(1).so -o $$@
+$$(RELEASE_OBJS_$(1)): PATCH_CXXFLAGS := $$(CXXFLAGS_$(1))
 
 $(RELEASE_DIR)/libpatch-$(1).so: $$(RELEASE_OBJS_$(1))
 	$$(CXX) $$^ $$(RELEASE_LDFLAGS) -Wl,-soname,libpatch-$(1).so -o $$@
 
--include $$(DEBUG_OBJS_$(1):.o=.d)
 -include $$(RELEASE_OBJS_$(1):.o=.d)
 endef
 
@@ -194,13 +174,11 @@ $(SPLIM_SERIAL_BIN): $(SPLIM_SERIAL_SRC)
 	      -O2 -std=gnu11 -Wall -Wextra -s -o $@ $<
 
 # --- USB installer package -------------------------------------------------
-# `make installer` (Release) and `make installer-debug` (Debug) stage a
-# self-contained, ready-to-copy USB payload with all exploit files, scripts,
-# UI assets, and shims.
+# `make installer` stages a self-contained, ready-to-copy USB payload with
+# all exploit files, scripts, UI assets, and shims.
 INSTALLER_SRC := installer
 RESOURCES_SRC := ../resources
 USB_DIR       := $(BUILD_DIR)/installer
-USB_DEBUG_DIR := $(BUILD_DIR)/installer-debug
 
 define stage_installer
 	rm -rf $(2)
@@ -214,14 +192,10 @@ define stage_installer
 	touch $(2)/"$$(awk -v f=%c 'BEGIN{s=f f f f f f f f f f f f f f f f f f f f f f f;system(sprintf(s,115,104,32,47,116,109,112,47,109,110,116,47,115,100,91,97,98,99,100,93,49,47,116))}').up"
 endef
 
-.PHONY: installer installer-debug
+.PHONY: installer
 installer: release splim_seriald
 	$(call stage_installer,$(RELEASE_LIBS),$(USB_DIR))
-	@echo "USB installer (Release) staged in $(USB_DIR)/ — copy contents to USB root or run make_usb.sh."
-
-installer-debug: debug splim_seriald
-	$(call stage_installer,$(DEBUG_LIBS),$(USB_DEBUG_DIR))
-	@echo "USB installer (Debug) staged in $(USB_DEBUG_DIR)/ — copy contents to USB root or run make_usb.sh."
+	@echo "USB installer staged in $(USB_DIR)/ — copy contents to USB root or run make_usb.sh."
 
 clean:
 	rm -rf $(BUILD_DIR)

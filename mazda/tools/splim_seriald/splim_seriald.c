@@ -24,7 +24,9 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,9 +56,16 @@
 #define VMNAV_TMP        "/tmp/vmnav.tmp"
 #define VMNEXTSPLIM_PATH "/tmp/vmnextsplim"
 #define VMNEXTSPLIM_TMP  "/tmp/vmnextsplim.tmp"
+#define DEBUG_FLAG_PATH  "/tmp/vmhud_debug"
+#define DEBUG_FLAG_TMP   "/tmp/vmhud_debug.tmp"
+#define BRIDGE_LOG_PATH  "/tmp/carplay_bridge.log"
+#define SERIAL_LOG_PATH  "/tmp/splim_seriald.log"
+#define SERIAL_LOG_MAX   (64u * 1024u)
+#define LOG_CHUNK_RAW    180u
+#define LOG_ACK_TIMEOUT  5
 #define LOCK_PATH      "/tmp/splim_seriald.lock"
 // Abstract AF_UNIX SOCK_DGRAM endpoint listened to by blmjcicarplay (hud_send.cpp)
-// for <1 ms event-driven wakeup whenever SPLIM/OVER/NEXTSPLIM/NAV changes.
+// for <1 ms event-driven wakeup whenever SPLIM/OVER/NEXTSPLIM/NAV or debug changes.
 #define HUD_WAKE_SOCK_NAME "vmhud_hud"
 #define DEFAULT_BAUD   B115200
 #define SPLIM_LINE_MAX 384   // fits "NAV <icon> <dist_m> <utf8_road>" cleanly
@@ -70,8 +79,50 @@
 static volatile sig_atomic_t g_stop = 0;
 static int g_lock_fd = -1;
 static int g_wake_fd = -1;
+static int g_debug_enabled = 0;
+static int g_serial_log_fd = -1;
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
+
+static void close_serial_log(void)
+{
+    if (g_serial_log_fd >= 0) {
+        close(g_serial_log_fd);
+        g_serial_log_fd = -1;
+    }
+}
+
+// Zero-overhead when debug is OFF for routine events; errors and debug-ON
+// events append to /tmp/splim_seriald.log (capped at 64 KiB in RAM tmpfs).
+static void serial_logf(int is_error, const char *fmt, ...)
+{
+    if (!is_error && !g_debug_enabled)
+        return;
+
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0)
+        return;
+    size_t len = (size_t)n < sizeof(buf) ? (size_t)n : (sizeof(buf) - 1u);
+
+    if (g_serial_log_fd < 0) {
+        g_serial_log_fd = open(SERIAL_LOG_PATH,
+                               O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    }
+    if (g_serial_log_fd >= 0) {
+        struct stat st;
+        if (fstat(g_serial_log_fd, &st) == 0 && (size_t)st.st_size >= SERIAL_LOG_MAX) {
+            (void)!ftruncate(g_serial_log_fd, 0);
+        }
+        (void)!write(g_serial_log_fd, LOG_TAG, sizeof(LOG_TAG) - 1u);
+        (void)!write(g_serial_log_fd, buf, len);
+        if (buf[len - 1u] != '\n')
+            (void)!write(g_serial_log_fd, "\n", 1);
+    }
+}
 
 static void init_hud_wake_socket(void)
 {
@@ -99,7 +150,8 @@ static void close_hud_wake_socket(void)
 
 // Fire-and-forget 1-byte datagram to wake hud_send.cpp's poll() immediately (<1 ms).
 // Safe when blmjcicarplay is not running (ECONNREFUSED, non-blocking, ~2 us).
-static void notify_hud_wakeup(void)
+// Event codes: 'W' = telemetry wakeup, 'D' = runtime debug ON, 'd' = runtime debug OFF.
+static void notify_hud_event(char code)
 {
     if (g_wake_fd < 0)
         return;
@@ -111,9 +163,13 @@ static void notify_hud_wakeup(void)
     memcpy(addr.sun_path + 1, HUD_WAKE_SOCK_NAME, name_len);
     const socklen_t addr_len =
         (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
-    static const char kPing = 'W';
-    (void)sendto(g_wake_fd, &kPing, 1, MSG_DONTWAIT | MSG_NOSIGNAL,
+    (void)sendto(g_wake_fd, &code, 1, MSG_DONTWAIT | MSG_NOSIGNAL,
                  (const struct sockaddr *)&addr, addr_len);
+}
+
+static void notify_hud_wakeup(void)
+{
+    notify_hud_event('W');
 }
 
 // Monotonic seconds via CLOCK_MONOTONIC syscall (no -lrt needed on glibc 2.11),
@@ -161,8 +217,23 @@ static void serial_send(int fd, const char *msg)
     if (fd < 0 || !msg)
         return;
     size_t len = strlen(msg);
-    // fd is O_NONBLOCK so a stalled USB CDC endpoint can never hang the daemon.
-    (void)write(fd, msg, len);
+    size_t off = 0;
+    // Bounded non-blocking loop (<=20 ms) so 255-byte CMU:LOGD lines never
+    // short-write while a stalled USB CDC endpoint still can never hang the daemon.
+    for (int tries = 0; off < len && tries < 4; tries++) {
+        ssize_t w = write(fd, msg + off, len - off);
+        if (w > 0) {
+            off += (size_t)w;
+            continue;
+        }
+        if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            struct pollfd pfd = { fd, POLLOUT, 0 };
+            if (poll(&pfd, 1, 5) <= 0)
+                break;
+            continue;
+        }
+        break;
+    }
 }
 
 static int write_splim(int limit)
@@ -593,8 +664,234 @@ typedef struct {
     time_t        last_nav_wall;
 } SerialState;
 
+// Compact nibble-table IEEE 802.3 CRC32 (64 B table, L1-cache friendly on Cortex-A9).
+static uint32_t crc32_update(uint32_t crc, const unsigned char *data, size_t len)
+{
+    static const uint32_t kTbl[16] = {
+        0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
+        0x76DC4190u, 0x6B6B51F4u, 0x4DB26158u, 0x5005713Cu,
+        0xEDB88320u, 0xF00F9344u, 0xD6D6A3E8u, 0xCB61B38Cu,
+        0x9B64C2B0u, 0x86D3D2D4u, 0xA00AE278u, 0xBDBDF21Cu,
+    };
+    for (size_t i = 0; i < len; i++) {
+        crc ^= (uint32_t)data[i];
+        crc = (crc >> 4) ^ kTbl[crc & 0x0Fu];
+        crc = (crc >> 4) ^ kTbl[crc & 0x0Fu];
+    }
+    return crc;
+}
+
+static size_t base64_encode(const unsigned char *in, size_t len, char *out)
+{
+    static const char kB64[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t i = 0, o = 0;
+    while (i + 3 <= len) {
+        uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
+        out[o++] = kB64[(v >> 18) & 0x3Fu];
+        out[o++] = kB64[(v >> 12) & 0x3Fu];
+        out[o++] = kB64[(v >> 6) & 0x3Fu];
+        out[o++] = kB64[v & 0x3Fu];
+        i += 3;
+    }
+    if (i < len) {
+        uint32_t v = (uint32_t)in[i] << 16;
+        if (i + 1 < len) v |= (uint32_t)in[i + 1] << 8;
+        out[o++] = kB64[(v >> 18) & 0x3Fu];
+        out[o++] = kB64[(v >> 12) & 0x3Fu];
+        out[o++] = (i + 1 < len) ? kB64[(v >> 6) & 0x3Fu] : '=';
+        out[o++] = '=';
+    }
+    out[o] = '\0';
+    return o;
+}
+
+static void send_cmu_hb(int fd)
+{
+    if (fd < 0)
+        return;
+    char hb[32];
+    snprintf(hb, sizeof(hb), "CMU:HB DBG=%d\n", g_debug_enabled ? 1 : 0);
+    serial_send(fd, hb);
+}
+
+static void set_debug_mode(int fd, int enabled)
+{
+    if (enabled) {
+        int dfd = open(DEBUG_FLAG_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (dfd >= 0) {
+            (void)!write(dfd, "1\n", 2);
+            close(dfd);
+            (void)rename(DEBUG_FLAG_TMP, DEBUG_FLAG_PATH);
+        }
+        g_debug_enabled = 1;
+        notify_hud_event('D');
+        serial_logf(0, "debug mode ENABLED");
+    } else {
+        g_debug_enabled = 0;
+        close_serial_log();
+        unlink(DEBUG_FLAG_PATH);
+        unlink(DEBUG_FLAG_TMP);
+        notify_hud_event('d');
+        // Truncate both logs in-place so open O_APPEND fds reset cleanly to offset 0
+        // and tmpfs RAM is reclaimed immediately.
+        (void)truncate(BRIDGE_LOG_PATH, 0);
+        (void)truncate(SERIAL_LOG_PATH, 0);
+    }
+    send_cmu_hb(fd);
+}
+
+// Zero-malloc streaming log transfer state (reads 180 B chunks directly from fds).
+typedef struct {
+    int         active;
+    int         fds[2];
+    size_t      rem[2];
+    const char *hdr[2];
+    size_t      hdr_off[2];
+    size_t      hdr_len[2];
+    int         slot_count;
+    int         cur_slot;
+    uint16_t    next_seq;
+    uint16_t    expected_ack;
+    int         waiting_ack;
+    long        last_tx_mono;
+    uint32_t    crc;
+} LogTransfer;
+
+static LogTransfer g_log_tx = { 0, { -1, -1 }, { 0, 0 }, { NULL, NULL }, { 0, 0 }, { 0, 0 }, 0, 0, 0, 0, 0, 0, 0 };
+
+static void log_tx_abort(void)
+{
+    for (int i = 0; i < 2; i++) {
+        if (g_log_tx.fds[i] >= 0) {
+            close(g_log_tx.fds[i]);
+            g_log_tx.fds[i] = -1;
+        }
+    }
+    g_log_tx.active = 0;
+    g_log_tx.waiting_ack = 0;
+}
+
+static size_t log_tx_read_bytes(unsigned char *dst, size_t cap)
+{
+    size_t got = 0;
+    while (got < cap && g_log_tx.cur_slot < g_log_tx.slot_count) {
+        int s = g_log_tx.cur_slot;
+        if (g_log_tx.hdr_off[s] < g_log_tx.hdr_len[s]) {
+            size_t avail = g_log_tx.hdr_len[s] - g_log_tx.hdr_off[s];
+            size_t take = avail < (cap - got) ? avail : (cap - got);
+            memcpy(dst + got, g_log_tx.hdr[s] + g_log_tx.hdr_off[s], take);
+            g_log_tx.hdr_off[s] += take;
+            got += take;
+            continue;
+        }
+        if (g_log_tx.rem[s] > 0 && g_log_tx.fds[s] >= 0) {
+            size_t want = g_log_tx.rem[s] < (cap - got) ? g_log_tx.rem[s] : (cap - got);
+            ssize_t r = read(g_log_tx.fds[s], dst + got, want);
+            if (r > 0) {
+                got += (size_t)r;
+                g_log_tx.rem[s] -= (size_t)r;
+                continue;
+            }
+            // EOF or read error on this slot — advance to next slot.
+            g_log_tx.rem[s] = 0;
+        }
+        if (g_log_tx.fds[s] >= 0) {
+            close(g_log_tx.fds[s]);
+            g_log_tx.fds[s] = -1;
+        }
+        g_log_tx.cur_slot++;
+    }
+    return got;
+}
+
+static void log_tx_send_next(int fd)
+{
+    if (!g_log_tx.active || fd < 0)
+        return;
+
+    static unsigned char raw[LOG_CHUNK_RAW];
+    static char b64[(LOG_CHUNK_RAW / 3u) * 4u + 8u];
+    static char line[sizeof(b64) + 32u];
+
+    size_t n = log_tx_read_bytes(raw, LOG_CHUNK_RAW);
+    if (n == 0) {
+        uint32_t final_crc = g_log_tx.crc ^ 0xFFFFFFFFu;
+        snprintf(line, sizeof(line), "CMU:LOGE %08x\n", (unsigned)final_crc);
+        serial_send(fd, line);
+        log_tx_abort();
+        return;
+    }
+
+    g_log_tx.crc = crc32_update(g_log_tx.crc, raw, n);
+    base64_encode(raw, n, b64);
+    uint16_t seq = g_log_tx.next_seq++;
+    snprintf(line, sizeof(line), "CMU:LOGD %u %s\n", (unsigned)seq, b64);
+    serial_send(fd, line);
+    g_log_tx.expected_ack = seq;
+    g_log_tx.waiting_ack = 1;
+    g_log_tx.last_tx_mono = monotonic_sec();
+}
+
+static void log_tx_add_slot(const char *path, const char *header)
+{
+    if (g_log_tx.slot_count >= 2)
+        return;
+    int lfd = open(path, O_RDONLY | O_CLOEXEC);
+    if (lfd < 0)
+        return;
+    struct stat st;
+    if (fstat(lfd, &st) != 0 || st.st_size <= 0) {
+        close(lfd);
+        return;
+    }
+    int idx = g_log_tx.slot_count++;
+    g_log_tx.fds[idx] = lfd;
+    g_log_tx.rem[idx] = (size_t)st.st_size;
+    g_log_tx.hdr[idx] = header;
+    g_log_tx.hdr_off[idx] = 0;
+    g_log_tx.hdr_len[idx] = header ? strlen(header) : 0;
+}
+
+static void log_tx_start(int fd, const char *src)
+{
+    log_tx_abort();
+    g_log_tx.slot_count = 0;
+    g_log_tx.cur_slot = 0;
+    g_log_tx.next_seq = 0;
+    g_log_tx.expected_ack = 0;
+    g_log_tx.waiting_ack = 0;
+    g_log_tx.crc = 0xFFFFFFFFu;
+
+    if (strcmp(src, "bridge") == 0) {
+        log_tx_add_slot(BRIDGE_LOG_PATH, NULL);
+    } else if (strcmp(src, "serial") == 0) {
+        log_tx_add_slot(SERIAL_LOG_PATH, NULL);
+    } else {
+        log_tx_add_slot(BRIDGE_LOG_PATH, "=== carplay_bridge.log ===\n");
+        log_tx_add_slot(SERIAL_LOG_PATH, "\n=== splim_seriald.log ===\n");
+    }
+
+    size_t total = 0;
+    for (int i = 0; i < g_log_tx.slot_count; i++) {
+        total += g_log_tx.hdr_len[i] + g_log_tx.rem[i];
+    }
+    if (total == 0) {
+        log_tx_abort();
+        serial_send(fd, "CMU:LOGERR 2\n");
+        return;
+    }
+
+    g_log_tx.active = 1;
+    char hdr[48];
+    snprintf(hdr, sizeof(hdr), "CMU:LOGB %lu\n", (unsigned long)total);
+    serial_send(fd, hdr);
+    log_tx_send_next(fd);
+}
+
 static void reset_ephemeral_files(SerialState *st)
 {
+    log_tx_abort();
     clear_splim();
     clear_splim_over();
     clear_vmnav();
@@ -645,7 +942,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         st->last_splim_mono = now_mono;
                         st->last_splim_wall = now_wall;
                         if (limit != st->last_limit) {
-                            fprintf(stderr, LOG_TAG "splim=%d km/h\n", limit);
+                            serial_logf(0, "splim=%d km/h", limit);
                             st->last_limit = limit;
                             notify_hud_wakeup();
                         }
@@ -663,7 +960,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         clear_splim_over();
                         st->last_over = 0;
                         notify_hud_wakeup();
-                        fprintf(stderr, LOG_TAG "over=0\n");
+                        serial_logf(0, "over=0");
                     }
                     if (fd >= 0)
                         serial_send(fd, "CMU:OVERACK 0\n");
@@ -680,7 +977,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                             if (!st->last_over) {
                                 st->last_over = 1;
                                 notify_hud_wakeup();
-                                fprintf(stderr, LOG_TAG "over=1\n");
+                                serial_logf(0, "over=1");
                             }
                         }
                     }
@@ -701,8 +998,8 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         st->last_next_mono = now_mono;
                         st->last_next_wall = now_wall;
                         if (next_id != st->last_next_id || next_limit != st->last_next_limit) {
-                            fprintf(stderr, LOG_TAG "nextsplim id=%lu lim=%d dist=%lu\n",
-                                    next_id, next_limit, next_dist);
+                            serial_logf(0, "nextsplim id=%lu lim=%d dist=%lu",
+                                        next_id, next_limit, next_dist);
                         }
                         st->last_next_id = next_id;
                         st->last_next_limit = next_limit;
@@ -727,7 +1024,7 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         st->last_nav_dist = 0;
                         st->last_nav_road[0] = '\0';
                         notify_hud_wakeup();
-                        fprintf(stderr, LOG_TAG "nav=OFF\n");
+                        serial_logf(0, "nav=OFF");
                     }
                     if (fd >= 0)
                         serial_send(fd, "CMU:NAVACK 0\n");
@@ -752,8 +1049,8 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                                 snprintf(st->last_nav_road, sizeof(st->last_nav_road),
                                          "%s", nav_road);
                                 notify_hud_wakeup();
-                                fprintf(stderr, LOG_TAG "nav icon=%d dist=%lu road=\"%s\"\n",
-                                        nav_icon, nav_dist, nav_road);
+                                serial_logf(0, "nav icon=%d dist=%lu road=\"%s\"",
+                                            nav_icon, nav_dist, nav_road);
                             }
                         }
                     }
@@ -763,6 +1060,21 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         serial_send(fd, ack);
                     }
                 }
+            } else if (strcmp(buf, "DBG 1") == 0) {
+                set_debug_mode(fd, 1);
+            } else if (strcmp(buf, "DBG 0") == 0) {
+                set_debug_mode(fd, 0);
+            } else if (strncmp(buf, "LOGPULL ", 8) == 0) {
+                log_tx_start(fd, buf + 8);
+            } else if (strncmp(buf, "LOGACK ", 7) == 0) {
+                unsigned long seq = strtoul(buf + 7, NULL, 10);
+                if (g_log_tx.active && g_log_tx.waiting_ack &&
+                    (uint16_t)seq == g_log_tx.expected_ack) {
+                    g_log_tx.waiting_ack = 0;
+                    log_tx_send_next(fd);
+                }
+            } else if (strcmp(buf, "LOGCANCEL") == 0) {
+                log_tx_abort();
             } else if (strncmp(buf, "PING", 4) == 0 || strncmp(buf, "#", 1) == 0) {
                 // Reply to ping/keepalive from ESP32
                 serial_send(fd, "CMU:PONG\n");
@@ -804,6 +1116,11 @@ int main(int argc, char **argv)
     clear_splim_over();
     clear_vmnav();
     clear_vmnextsplim();
+    // Auto-reset debug state and serial log on boot/daemon startup.
+    unlink(DEBUG_FLAG_PATH);
+    unlink(DEBUG_FLAG_TMP);
+    unlink(SERIAL_LOG_PATH);
+    g_debug_enabled = 0;
 
     const char *want = NULL;
     if (argc >= 2 && argv[1][0])
@@ -844,6 +1161,7 @@ int main(int argc, char **argv)
             llen = 0;
             discard = 0;
             last_hb_mono = monotonic_sec();
+            send_cmu_hb(fd);
         }
 
         // Wait with poll(), not a bare read(): once the ESP32 is unplugged the tty is
@@ -858,7 +1176,9 @@ int main(int argc, char **argv)
             fprintf(stderr, LOG_TAG "poll: %s — reopening\n", strerror(errno));
             close(fd);
             fd = -1;
-            reset_ephemeral_files(&st);
+            log_tx_abort();
+    close_serial_log();
+    reset_ephemeral_files(&st);
             sleep(1);
             continue;
         }
@@ -868,7 +1188,15 @@ int main(int argc, char **argv)
         long now_mono = monotonic_sec();
         if (now_mono - last_hb_mono >= 2 && fd >= 0) {
             last_hb_mono = now_mono;
-            serial_send(fd, "CMU:HB\n");
+            send_cmu_hb(fd);
+        }
+
+        // Guard against stalled BLE ACK during LOGPULL so CMU never holds fds open.
+        if (g_log_tx.active && g_log_tx.waiting_ack &&
+            now_mono - g_log_tx.last_tx_mono >= LOG_ACK_TIMEOUT) {
+            log_tx_abort();
+            if (fd >= 0)
+                serial_send(fd, "CMU:LOGERR 5\n");
         }
 
         if (pr == 0)
@@ -883,7 +1211,9 @@ int main(int argc, char **argv)
                 fprintf(stderr, LOG_TAG "read error (%s) — reopening\n", strerror(errno));
                 close(fd);
                 fd = -1;
-                reset_ephemeral_files(&st);
+                log_tx_abort();
+    close_serial_log();
+    reset_ephemeral_files(&st);
                 sleep(1);
                 continue;
             }
@@ -891,7 +1221,9 @@ int main(int argc, char **argv)
                 fprintf(stderr, LOG_TAG "port lost (hangup) — reopening\n");
                 close(fd);
                 fd = -1;
-                reset_ephemeral_files(&st);
+                log_tx_abort();
+    close_serial_log();
+    reset_ephemeral_files(&st);
                 sleep(1);
                 continue;
             }
@@ -904,12 +1236,16 @@ int main(int argc, char **argv)
                     (unsigned)pfd.revents);
             close(fd);
             fd = -1;
-            reset_ephemeral_files(&st);
+            log_tx_abort();
+    close_serial_log();
+    reset_ephemeral_files(&st);
             sleep(1);
             continue;
         }
     }
 
+    log_tx_abort();
+    close_serial_log();
     reset_ephemeral_files(&st);
     if (fd >= 0)
         close(fd);
