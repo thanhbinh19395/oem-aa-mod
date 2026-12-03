@@ -28,7 +28,6 @@ static constexpr uint32_t kNextClearDebounceMs  = 3000;
 static constexpr uint32_t kNextReemitMs         = 1000;
 static constexpr uint32_t kKeepaliveMs          = 2000;
 static constexpr uint32_t kNavKeepaliveMs       = 1500;
-static constexpr uint32_t kNavTimeoutMs         = 6000;
 static constexpr size_t   kMaxRoadBytes         = 192;
 
 static String g_name     = "VIETMAP-HUD-H50";
@@ -117,7 +116,6 @@ static std::mutex g_navMutex;
 static PendingNav g_pendingNav;
 static std::atomic<bool>     g_navDirty{false};
 static std::atomic<bool>     g_navOffReq{false};
-static std::atomic<uint32_t> g_lastNavRxMs{0};
 
 // loop()-owned active nav state & dedup.
 static bool     g_navGuiding      = false;
@@ -150,6 +148,14 @@ static uint32_t              g_lastDisplayMs = 0;
 static void serialWriteLine(const char *line, size_t len) {
   std::lock_guard<std::mutex> guard(g_serialMutex);
   Serial.write(reinterpret_cast<const uint8_t *>(line), len);
+}
+
+// Unsigned wrap-safe elapsed time for timestamps that may be written from Core 0
+// (NimBLE) or later within the same loop() tick after `now = millis()` was sampled.
+// A timestamp slightly ahead of `now` (diff >= 0x80000000) is treated as 0 ms elapsed.
+static inline uint32_t elapsedSince(uint32_t now, uint32_t ts) {
+  const uint32_t diff = now - ts;
+  return (diff < 0x80000000u) ? diff : 0u;
 }
 
 #ifdef VMHUD_SERIAL_DEBUG
@@ -457,7 +463,6 @@ static void onH50Frame(const vmhud::H50Frame &frame) {
           g_pendingNav.distance = dir.distanceM;
           sanitizeRoadUtf8(dir.roadName, dir.roadNameLen, g_pendingNav.road, sizeof(g_pendingNav.road));
         }
-        g_lastNavRxMs.store(millis(), std::memory_order_relaxed);
         g_navDirty.store(true, std::memory_order_release);
       }
       debugLogf("[H50] DIR mv=%u icon=%u dist=%lu\n",
@@ -767,7 +772,7 @@ void loop() {
   processCmuSerial();
 
   if (g_cmuConnected.load(std::memory_order_relaxed) &&
-      (now - g_lastCmuRxMs.load(std::memory_order_relaxed) > 4500u)) {
+      elapsedSince(now, g_lastCmuRxMs.load(std::memory_order_relaxed)) > 4500u) {
     g_cmuConnected.store(false, std::memory_order_relaxed);
     g_displayDirty.store(true, std::memory_order_relaxed);
     debugLogf("[CMU] splim service disconnected (timeout)\n");
@@ -819,29 +824,20 @@ void loop() {
     }
   }
 
-  if (g_navGuiding) {
-    if (now - g_lastNavRxMs.load(std::memory_order_relaxed) > kNavTimeoutMs) {
-      g_navGuiding = false;
-      g_navIcon = 0;
-      g_navDist = 0;
-      g_navRoad[0] = '\0';
-      emitNavOff();
-      debugLogf("[NAV] timeout -> NAV OFF\n");
-    } else if (now - g_lastNavEmitMs >= kNavKeepaliveMs) {
-      emitNav(g_navIcon, g_navDist, g_navRoad);
-    }
+  if (g_navGuiding && elapsedSince(now, g_lastNavEmitMs) >= kNavKeepaliveMs) {
+    emitNav(g_navIcon, g_navDist, g_navRoad);
   }
 
   // SPLIM USB serial keepalive / probe emission to CMU.
   if (lim >= 5 && lim <= 200) {
     const bool forceEmit = g_splimForceEmit.exchange(false, std::memory_order_acquire);
     if (forceEmit || lim != g_lastEmittedLimit.load(std::memory_order_relaxed) ||
-        (now - g_lastKeepaliveMs) >= kKeepaliveMs) {
+        elapsedSince(now, g_lastKeepaliveMs) >= kKeepaliveMs) {
       emitSplim(lim);
     }
   } else {
     g_splimForceEmit.store(false, std::memory_order_relaxed);
-    if (!g_navGuiding && (now - g_lastKeepaliveMs) >= kKeepaliveMs) {
+    if (!g_navGuiding && elapsedSince(now, g_lastKeepaliveMs) >= kKeepaliveMs) {
       g_lastKeepaliveMs = now;
       serialWriteLine("PING\n", 5);
     }
@@ -857,7 +853,7 @@ void loop() {
   uint16_t candNextDist = 0;
   const uint8_t rawNext = g_nextLimit.load(std::memory_order_acquire);
   if (rawNext >= 5 && rawNext <= 200 &&
-      (now - g_nextRxMs.load(std::memory_order_relaxed)) <= kNextSourceStaleMs) {
+      elapsedSince(now, g_nextRxMs.load(std::memory_order_relaxed)) <= kNextSourceStaleMs) {
     candNextLim = rawNext;
     candNextDist = g_nextDist.load(std::memory_order_relaxed);
   }
@@ -875,7 +871,7 @@ void loop() {
       const uint16_t distDiff = (candNextDist > g_lastNextEmitDist)
                                     ? (candNextDist - g_lastNextEmitDist)
                                     : (g_lastNextEmitDist - candNextDist);
-      if ((now - g_lastNextEmitMs) >= kNextReemitMs ||
+      if (elapsedSince(now, g_lastNextEmitMs) >= kNextReemitMs ||
           (candNextDist != g_lastNextEmitDist &&
            (candNextDist == 0 || g_lastNextEmitDist == 0 || distDiff >= 10u))) {
         emitNextSplim(g_nextAlertId, candNextLim, candNextDist);
@@ -887,7 +883,7 @@ void loop() {
       g_nextAbsentSinceMs = 0;
     } else if (g_nextAbsentSinceMs == 0) {
       g_nextAbsentSinceMs = now;
-    } else if ((now - g_nextAbsentSinceMs) >= kNextClearDebounceMs) {
+    } else if (elapsedSince(now, g_nextAbsentSinceMs) >= kNextClearDebounceMs) {
       g_latchedNextLimit = 0;
       g_nextAbsentSinceMs = 0;
     }
@@ -919,7 +915,7 @@ void loop() {
   // Overspeed detection ("OVER 1" / "OVER 0") for Mazda HUD.
   {
     const uint32_t spdRxMs = g_lastSpeedRxMs.load(std::memory_order_relaxed);
-    const bool speedFresh = vmActive && spdRxMs != 0 && ((now - spdRxMs) <= kSpeedStaleMs);
+    const bool speedFresh = vmActive && spdRxMs != 0 && (elapsedSince(now, spdRxMs) <= kSpeedStaleMs);
     const uint16_t curSpd = speedFresh ? g_currentSpeed.load(std::memory_order_relaxed) : 0u;
     if (g_overClearReq.exchange(false, std::memory_order_acquire)) {
       g_hudOverspeed = false;
@@ -927,7 +923,7 @@ void loop() {
     }
     g_hudOverspeed = speedFresh ? vmhud::evaluateOverspeed(lim, curSpd, g_hudOverspeed) : false;
     if (g_hudOverspeed != g_lastEmittedOver ||
-        (g_hudOverspeed && (now - g_lastOverEmitMs) >= kKeepaliveMs)) {
+        (g_hudOverspeed && elapsedSince(now, g_lastOverEmitMs) >= kKeepaliveMs)) {
       emitOver(g_hudOverspeed);
     }
   }
@@ -951,7 +947,7 @@ void loop() {
       const uint8_t upSign = g_upcomingSignCode.load(std::memory_order_acquire);
       const uint16_t upDist = g_upcomingSignDist.load(std::memory_order_relaxed);
       const bool upFresh = (upSign != vmhud::kSignNone) &&
-                           ((now - g_upcomingSignRxMs.load(std::memory_order_relaxed)) <= kSignDistStaleMs);
+                           (elapsedSince(now, g_upcomingSignRxMs.load(std::memory_order_relaxed)) <= kSignDistStaleMs);
       if (upFresh) {
         cphSt.activeSignCode = upSign;
         cphSt.activeSignDistM = upDist;
@@ -987,7 +983,7 @@ void loop() {
 
   // Manage Instance 1 non-connectable FFF8 wakeup beacon for CarPlay Helper.
   const bool wakeSettled = vmActive &&
-                           ((now - g_hudInfoOkMs.load(std::memory_order_relaxed)) >= kWakePostReadyDelayMs);
+                           (elapsedSince(now, g_hudInfoOkMs.load(std::memory_order_relaxed)) >= kWakePostReadyDelayMs);
   const bool shouldWakeAdv = wakeSettled && !g_subCph.load(std::memory_order_acquire);
   if (shouldWakeAdv && !g_wakeAdvRunning) {
     NimBLEDevice::getAdvertising()->stop(kAdvInstWake);

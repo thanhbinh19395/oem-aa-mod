@@ -36,6 +36,9 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
@@ -113,10 +116,15 @@ static void notify_hud_wakeup(void)
                  (const struct sockaddr *)&addr, addr_len);
 }
 
-// Monotonic seconds via Linux sysinfo() (in libc on glibc 2.11+, no -lrt needed).
-// Immune to RTC / GPS / NTP wall-clock jumps.
+// Monotonic seconds via CLOCK_MONOTONIC syscall (no -lrt needed on glibc 2.11),
+// matching blmjcicarplay's mono_ms() clock and immune to RTC / GPS / NTP jumps.
 static long monotonic_sec(void)
 {
+#ifdef __linux__
+    struct timespec ts;
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) == 0)
+        return (long)ts.tv_sec;
+#endif
     struct sysinfo si;
     if (sysinfo(&si) == 0)
         return si.uptime;
@@ -163,7 +171,7 @@ static int write_splim(int limit)
         return -1;
 
     char buf[48];
-    int blen = snprintf(buf, sizeof(buf), "%d %ld\n", limit, (long)time(NULL));
+    int blen = snprintf(buf, sizeof(buf), "%d %ld\n", limit, monotonic_sec());
     if (blen <= 0 || (size_t)blen >= sizeof(buf))
         return -1;
 
@@ -202,7 +210,7 @@ static void clear_splim_over(void)
 static int write_splim_over(void)
 {
     char buf[48];
-    int blen = snprintf(buf, sizeof(buf), "1 %ld\n", (long)time(NULL));
+    int blen = snprintf(buf, sizeof(buf), "1 %ld\n", monotonic_sec());
     if (blen <= 0 || (size_t)blen >= sizeof(buf))
         return -1;
 
@@ -245,7 +253,7 @@ static int write_vmnextsplim(unsigned long alert_id, int limit, unsigned long di
 
     char buf[80];
     int blen = snprintf(buf, sizeof(buf), "%lu %d %lu %ld\n",
-                        alert_id, limit, dist_m, (long)time(NULL));
+                        alert_id, limit, dist_m, monotonic_sec());
     if (blen <= 0 || (size_t)blen >= sizeof(buf))
         return -1;
 
@@ -276,12 +284,13 @@ static int write_vmnav(int icon, unsigned long dist_m, const char *road)
 
     char buf[VMNAV_ROAD_MAX + 64];
     int blen;
+    long ts = monotonic_sec();
     if (road && road[0]) {
         blen = snprintf(buf, sizeof(buf), "%d %lu %ld %s\n",
-                        icon, dist_m, (long)time(NULL), road);
+                        icon, dist_m, ts, road);
     } else {
         blen = snprintf(buf, sizeof(buf), "%d %lu %ld\n",
-                        icon, dist_m, (long)time(NULL));
+                        icon, dist_m, ts);
     }
     if (blen <= 0 || (size_t)blen >= sizeof(buf))
         return -1;

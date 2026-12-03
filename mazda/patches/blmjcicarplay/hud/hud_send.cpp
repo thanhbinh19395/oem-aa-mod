@@ -295,7 +295,36 @@ static ssize_t read_tiny_file(const char *path, char *buf, size_t cap)
     return n;
 }
 
-// [VN-PATCH] Speed limit written by splim_seriald ("<limit> <unixtime>") on
+// Monotonic milliseconds without -lrt or std::chrono::steady_clock
+// (glibc 2.11 + libstdc++ 6.0.14 safe; immune to GPS/NTP wall-clock jumps).
+static int64_t mono_ms()
+{
+    struct timespec ts = {0, 0};
+#ifdef __linux__
+    if (::syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) != 0) {
+        return static_cast<int64_t>(std::time(nullptr)) * 1000LL;
+    }
+#else
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return static_cast<int64_t>(std::time(nullptr)) * 1000LL;
+    }
+#endif
+    return static_cast<int64_t>(ts.tv_sec) * 1000LL +
+           static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
+}
+
+// Validate a timestamp written by splim_seriald. Supports both CLOCK_MONOTONIC
+// seconds (< 1e9, immune to GPS/NTP wall-clock jumps) and legacy Unix epoch
+// seconds (>= 1e9) for mixed-version compatibility.
+static bool is_ts_fresh(long ts, long max_age_sec)
+{
+    long now = (ts < 1000000000L)
+        ? static_cast<long>(mono_ms() / 1000LL)
+        : static_cast<long>(std::time(nullptr));
+    return (now - ts <= max_age_sec) && (ts - now <= 2);
+}
+
+// [VN-PATCH] Speed limit written by splim_seriald ("<limit> <ts>") on
 // RAM tmpfs (/tmp/splim — zero eMMC flash VFS lookups or wear). Returns km/h,
 // or 0 if missing / stale / clock-skewed / implausible.
 static uint16_t read_splim()
@@ -308,14 +337,11 @@ static uint16_t read_splim()
     }
     int limit = 0; long ts = 0;
     if (std::sscanf(buf, "%d %ld", &limit, &ts) < 2) return 0;
-    long now = static_cast<long>(std::time(nullptr));
-    // Reject both stale (>8s old) and future-skewed (>2s ahead, e.g. wall clock
-    // stepped backward) timestamps so an old limit can never stick forever.
-    if (now - ts > 8 || ts - now > 2 || limit < 5 || limit > 200) return 0;
+    if (!is_ts_fresh(ts, 8) || limit < 5 || limit > 200) return 0;
     return static_cast<uint16_t>(limit);
 }
 
-// [OVERSPEED] Read the over-speed flag written by splim_seriald ("1 <unix_ts>")
+// [OVERSPEED] Read the over-speed flag written by splim_seriald ("1 <ts>")
 // on RAM tmpfs (/tmp/splim_over — zero eMMC flash VFS lookups when absent).
 // Rejects stale (>6s) or future-skewed (>2s) records.
 static bool read_over()
@@ -330,15 +356,12 @@ static bool read_over()
     long ts = 0;
     int n = std::sscanf(buf, "%d %ld", &v, &ts);
     if (n < 1 || v != 1) return false;
-    if (n >= 2) {
-        long now = static_cast<long>(std::time(nullptr));
-        if (now - ts > 6 || ts - now > 2) return false;
-    }
+    if (n >= 2 && !is_ts_fresh(ts, 6)) return false;
     return true;
 }
 
 // [VIETMAP-BLE] Read VietMap Live iPhone turn-by-turn navigation written by
-// splim_seriald ("<icon> <dist_m> <unix_ts>[ <road_utf8>]") in RAM tmpfs.
+// splim_seriald ("<icon> <dist_m> <ts>[ <road_utf8>]") in RAM tmpfs.
 // Returns true iff a fresh, valid navigation frame is present.
 static bool read_vmnav(NaviSnapshot &out)
 {
@@ -361,9 +384,7 @@ static bool read_vmnav(NaviSnapshot &out)
     if (std::sscanf(buf, "%u %lu %ld%n", &icon, &dist_m, &ts, &consumed) < 3) {
         return false;
     }
-    long now = static_cast<long>(std::time(nullptr));
-    // Reject stale (>6s old) or future-skewed (>2s ahead) snapshots.
-    if (now - ts > 6 || ts - now > 2) return false;
+    if (!is_ts_fresh(ts, 6)) return false;
     if (icon < 1u || icon > 60u || dist_m > 999000ul) return false;
 
     std::memset(&out, 0, sizeof(out));
@@ -393,26 +414,8 @@ static bool read_vmnav(NaviSnapshot &out)
     return true;
 }
 
-// Monotonic milliseconds without -lrt or std::chrono::steady_clock
-// (glibc 2.11 + libstdc++ 6.0.14 safe; immune to GPS/NTP wall-clock jumps).
-static int64_t mono_ms()
-{
-    struct timespec ts = {0, 0};
-#ifdef __linux__
-    if (::syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) != 0) {
-        return static_cast<int64_t>(std::time(nullptr)) * 1000LL;
-    }
-#else
-    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
-        return static_cast<int64_t>(std::time(nullptr)) * 1000LL;
-    }
-#endif
-    return static_cast<int64_t>(ts.tv_sec) * 1000LL +
-           static_cast<int64_t>(ts.tv_nsec) / 1000000LL;
-}
-
 // [VIETMAP-BLE] Read upcoming speed-limit alert written by splim_seriald
-// ("<id> <limit> <dist_m> <unix_ts>") in RAM tmpfs (/tmp/vmnextsplim).
+// ("<id> <limit> <dist_m> <ts>") in RAM tmpfs (/tmp/vmnextsplim).
 static bool read_vmnextsplim(hud_next_splim::IncomingAlert &out)
 {
     if (!libpatch_config::carplay_speed_limit() ||
@@ -431,8 +434,7 @@ static bool read_vmnextsplim(hud_next_splim::IncomingAlert &out)
     if (std::sscanf(buf, "%lu %u %lu %ld", &id, &lim, &dist_m, &ts) < 4) {
         return false;
     }
-    long now = static_cast<long>(std::time(nullptr));
-    if (now - ts > 8 || ts - now > 2) return false;
+    if (!is_ts_fresh(ts, 8)) return false;
     if (id == 0ul || lim < 5u || lim > 200u || dist_m > 999000ul) return false;
 
     out.id     = static_cast<uint32_t>(id);
@@ -776,11 +778,17 @@ static int open_wake_socket()
 void *splim_ticker_main(void *)
 {
     int wake_fd = open_wake_socket();
+    int64_t next_tick_ms = mono_ms() + 500LL;
     while (!g_stop.load(std::memory_order_relaxed)) {
         if (wake_fd >= 0) {
+            const int64_t now = mono_ms();
+            int wait_ms = static_cast<int>(next_tick_ms - now);
+            if (wait_ms < 0) wait_ms = 0;
+            if (wait_ms > 500) wait_ms = 500;
             struct pollfd pfd = { wake_fd, POLLIN, 0 };
-            int pr = ::poll(&pfd, 1, 500);
+            int pr = ::poll(&pfd, 1, wait_ms);
             if (g_stop.load(std::memory_order_relaxed)) break;
+            bool woke = false;
             if (pr > 0 && (pfd.revents & POLLIN)) {
                 char drain[32];
                 while (::recv(wake_fd, drain, sizeof(drain), MSG_DONTWAIT) > 0) {
@@ -788,13 +796,20 @@ void *splim_ticker_main(void *)
                 }
                 g_splim_ipc_seen.store(true, std::memory_order_relaxed);
                 g_splim_ipc_seq.fetch_add(1, std::memory_order_release);
-                wake_sender();
-                continue;
+                woke = true;
             }
             if (pr < 0 && errno == EINTR) continue;
-            // 500 ms keepalive timeout (or unexpected poll error) -> 2Hz tick.
-            g_splim_tick.fetch_add(1, std::memory_order_relaxed);
-            wake_sender();
+            // Always fire the 2Hz keepalive tick every 500 ms even when frequent
+            // IPC wakeups (e.g. NEXTSPLIM distance ticks) return from poll early.
+            const int64_t after = mono_ms();
+            if (after >= next_tick_ms || pr == 0) {
+                g_splim_tick.fetch_add(1, std::memory_order_relaxed);
+                next_tick_ms = after + 500LL;
+                woke = true;
+            }
+            if (woke) {
+                wake_sender();
+            }
         } else {
             usleep(500 * 1000);   // ~2Hz native cadence fallback
             if (g_stop.load(std::memory_order_relaxed)) break;
