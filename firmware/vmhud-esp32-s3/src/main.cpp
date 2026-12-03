@@ -21,7 +21,6 @@ static constexpr uint32_t kVmUnsubGraceMs       = 1500;
 static constexpr uint32_t kVmOrphanAclGraceMs   = 4000;
 static constexpr uint32_t kWakePostReadyDelayMs = 500;
 static constexpr uint32_t kWakeRotateMs         = 4000;
-static constexpr uint32_t kCphKeepaliveMs       = 5000;
 static constexpr uint32_t kSignDistStaleMs      = 3500;
 static constexpr uint32_t kSpeedStaleMs         = 5000;
 static constexpr uint32_t kNextSourceStaleMs    = 5000;
@@ -93,7 +92,6 @@ static vmhud::CphTelemetryState g_lastCphNotified;
 static uint8_t  g_lastCphWire[vmhud::kCphMaxFrameBytes] = {0};
 static size_t   g_lastCphWireLen   = 0;
 static bool     g_cphWireInit      = false;
-static uint32_t g_lastCphNotifyMs  = 0;
 static bool     g_hudOverspeed     = false;
 static bool     g_lastEmittedOver  = false;
 static uint32_t g_lastOverEmitMs   = 0;
@@ -977,11 +975,9 @@ void loop() {
     if (g_subCph.load(std::memory_order_acquire)) {
       const uint16_t cphH = g_cphConn.load(std::memory_order_acquire);
       if (cphH != BLE_HS_CONN_HANDLE_NONE &&
-          (forceCph || vmhud::isCphSemanticChange(g_lastCphNotified, cphSt) ||
-           (now - g_lastCphNotifyMs) >= kCphKeepaliveMs)) {
+          (forceCph || vmhud::isCphSemanticChange(g_lastCphNotified, cphSt))) {
         if (g_cph->notify(g_lastCphWire, g_lastCphWireLen, cphH)) {
           g_lastCphNotified = cphSt;
-          g_lastCphNotifyMs = now;
         } else if (forceCph) {
           g_cphForceNotify.store(true, std::memory_order_release);
         }
