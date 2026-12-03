@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "hud_codec.h"
@@ -527,12 +528,12 @@ int main()
         CHECK(vmhud::isCphSemanticChange(st, nextTick),
               "changed raw CMD 0x06 text ('1.2 km' -> '295 m') triggers semantic change");
         vmhud::CphTelemetryState subBucketTick = nextTick;
-        strcpy(subBucketTick.activeSignText, "265 m");
-        CHECK(!vmhud::isCphSemanticChange(nextTick, subBucketTick),
-              "CMD 0x06 sub-bucket meter drift ('295 m' -> '265 m', both 300m) suppressed");
         strcpy(subBucketTick.activeSignText, "245 m");
+        CHECK(!vmhud::isCphSemanticChange(nextTick, subBucketTick),
+              "CMD 0x06 sub-bucket meter drift ('295 m' -> '245 m', both 500m bucket) suppressed");
+        strcpy(subBucketTick.activeSignText, "95 m");
         CHECK(vmhud::isCphSemanticChange(nextTick, subBucketTick),
-              "CMD 0x06 bucket crossing ('295 m' -> '245 m', 300m -> 250m) triggers semantic change");
+              "CMD 0x06 bucket crossing ('295 m' -> '95 m', 500m -> 100m) triggers semantic change");
 
         // Corrupt XOR checksum byte -> rejected
         wire[wireLen - 1] ^= 0xFF;
@@ -566,16 +567,14 @@ int main()
         const uint8_t dupDummy100[8] = {1, 0x00, 0x64, 60, 1, 0x00, 0x64, 60};
         CHECK(!checkCmd01Alert(dupDummy100, 8, 60, cSign, cDist),
               "CMD 0x01 duplicate 100m placeholder in both slots ignored");
-        // 2) Same-limit speed camera at 350m on 60 km/h road
+        // 2) Same-limit speed camera at 350m on 60 km/h road -> disabled per user preference
         const uint8_t spdCam[8] = {1, 0x01, 0x5E, 60, 1, 0x00, 0x64, 60};
-        CHECK(checkCmd01Alert(spdCam, 8, 60, cSign, cDist) &&
-                  cSign == vmhud::kSignSpeedCamera && cDist == 350,
-              "CMD 0x01 same-limit speed camera -> kSignSpeedCamera 350m");
-        // 3) Red-light/traffic camera (type=2, lim=0) at 220m on 60 km/h road
+        CHECK(!checkCmd01Alert(spdCam, 8, 60, cSign, cDist),
+              "CMD 0x01 same-limit speed camera suppressed (camera alerts disabled)");
+        // 3) Red-light/traffic camera (type=2, lim=0) at 220m on 60 km/h road -> disabled per user preference
         const uint8_t trfCam[8] = {2, 0x00, 0xDC, 0, 1, 0x00, 0x64, 60};
-        CHECK(checkCmd01Alert(trfCam, 8, 60, cSign, cDist) &&
-                  cSign == vmhud::kSignTrafficCamera && cDist == 220,
-              "CMD 0x01 red-light camera -> kSignTrafficCamera 220m");
+        CHECK(!checkCmd01Alert(trfCam, 8, 60, cSign, cDist),
+              "CMD 0x01 red-light camera suppressed (camera alerts disabled)");
         // 4) Upcoming 50 km/h zone at 300m on 60 km/h road -> owned by upcomingSpeedLimit, not camera sign
         const uint8_t nextZone[8] = {1, 0x01, 0x2C, 50, 1, 0x00, 0x64, 60};
         CHECK(!checkCmd01Alert(nextZone, 8, 60, cSign, cDist),
