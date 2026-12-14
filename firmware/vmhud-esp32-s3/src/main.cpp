@@ -18,7 +18,11 @@
 static constexpr uint8_t  kAdvInstHud           = 0;
 static constexpr uint8_t  kAdvInstWake          = 1;
 static constexpr uint32_t kVmUnsubGraceMs       = 1500;
-static constexpr uint32_t kVmOrphanAclGraceMs   = 4000;
+static constexpr uint32_t kVmOrphanAclGraceMs   = 12000;
+static constexpr uint32_t kH50ReplyRetryMs      = 40;
+static constexpr uint8_t  kH50ReplyMaxAttempts  = 10;
+static constexpr uint32_t kH50SubReadyFallbackMs = 2000;
+static constexpr uint32_t kH50WriteReplyGraceMs = 150;
 static constexpr uint32_t kWakePostReadyDelayMs = 500;
 static constexpr uint32_t kWakeRotateMs         = 4000;
 static constexpr uint32_t kSignDistStaleMs      = 3500;
@@ -51,6 +55,8 @@ static NimBLECharacteristic *g_h50 = nullptr;
 static NimBLECharacteristic *g_cph = nullptr;
 static NimBLECharacteristic *g_cphLog = nullptr;
 static std::atomic<bool>     g_subH50{false};
+static std::atomic<uint32_t> g_subH50SinceMs{0};
+static std::atomic<bool>     g_h50RxSeen{false};
 static std::atomic<bool>     g_subCph{false};
 static std::atomic<bool>     g_subCphLog{false};
 static std::atomic<uint16_t> g_cphConn{BLE_HS_CONN_HANDLE_NONE};
@@ -69,10 +75,9 @@ static uint8_t    g_cphCmdTail = 0;
 static std::atomic<bool>     g_vmUnsubWatchdogActive{false};
 static std::atomic<uint32_t> g_vmUnsubWatchdogMs{0};
 
-static std::atomic<bool>     g_pendingH50Reply{false};
-static std::atomic<uint8_t>  g_pendingH50Cmd{0};
-static std::atomic<uint32_t> g_pendingH50Ts{0};
-static std::atomic<uint8_t>  g_h50StickySignCode{0};
+static std::mutex              g_h50ReplyMutex;
+static vmhud::H50ReplyQueue<8> g_h50ReplyQueue;
+static std::atomic<uint8_t>    g_h50StickySignCode{0};
 static std::atomic<uint32_t> g_h50PktCount{0};
 static std::atomic<uint8_t>  g_h50LastCmd{0};
 static std::atomic<uint8_t>  g_h50LastLen{0};
@@ -151,6 +156,7 @@ static std::atomic<bool>     g_cmuDebugEnabled{false};
 static std::atomic<uint32_t> g_lastCmuRxMs{0};
 static char   g_cmuRxBuf[320];
 static size_t g_cmuRxLen = 0;
+static bool   g_cmuRxDiscard = false;
 
 static std::atomic<uint8_t>  g_lastEmittedLimit{0};
 static std::atomic<bool>     g_splimForceEmit{false};
@@ -324,8 +330,10 @@ static void emitNextSplim(uint32_t alertId, uint8_t limit, uint16_t distM) {
 static bool sendH50Reply(uint8_t cmd, uint32_t timestamp) {
   if (g_h50 == nullptr) return false;
   const uint16_t connHandle = g_conn.load(std::memory_order_relaxed);
+  const bool canNotify = g_subH50.load(std::memory_order_relaxed) ||
+                         g_h50RxSeen.load(std::memory_order_acquire);
   if (!g_connected.load(std::memory_order_relaxed) ||
-      !g_subH50.load(std::memory_order_relaxed) ||
+      !canNotify ||
       connHandle == BLE_HS_CONN_HANDLE_NONE) {
     return false;
   }
@@ -378,22 +386,28 @@ static bool sendH50Reply(uint8_t cmd, uint32_t timestamp) {
 
 static void onH50Frame(const vmhud::H50Frame &frame) {
   debugLogf("[H50] RX cmd=0x%02X plen=%u\n", frame.command, (unsigned)frame.payloadSize);
+  const uint32_t now = millis();
+  g_h50RxSeen.store(true, std::memory_order_release);
+  g_connSinceMs.store(now, std::memory_order_relaxed);
   g_h50PktCount.fetch_add(1, std::memory_order_relaxed);
   g_h50LastCmd.store(frame.command, std::memory_order_relaxed);
   g_h50LastLen.store(frame.payloadSize > 255u ? 255u : static_cast<uint8_t>(frame.payloadSize),
                      std::memory_order_relaxed);
   g_displayDirty.store(true, std::memory_order_relaxed);
 
-  // 3-step initial handshake (0xFB -> 0xFC -> 0x24): reply on loop().
+  // 3-step initial handshake (0xFB -> 0xFC -> 0x24): queue FIFO reply for loop().
   if (frame.command == vmhud::kH50CmdQuerySerial ||
       frame.command == vmhud::kH50CmdQueryVersion ||
       frame.command == vmhud::kH50CmdQueryObdVersion) {
     const uint8_t bit = (frame.command == vmhud::kH50CmdQuerySerial) ? 1u
                       : (frame.command == vmhud::kH50CmdQueryVersion) ? 2u : 4u;
     g_h50HsMask.fetch_or(bit, std::memory_order_relaxed);
-    g_pendingH50Cmd.store(frame.command, std::memory_order_relaxed);
-    g_pendingH50Ts.store(frame.timestamp, std::memory_order_relaxed);
-    g_pendingH50Reply.store(true, std::memory_order_release);
+    {
+      std::lock_guard<std::mutex> guard(g_h50ReplyMutex);
+      if (!g_h50ReplyQueue.push(frame.command, frame.timestamp, now)) {
+        debugLogf("[H50] reply queue full, dropping cmd=0x%02X\n", frame.command);
+      }
+    }
     return;
   }
 
@@ -519,7 +533,12 @@ static void refreshWakeBeaconRandomAddr() {
 static void resetVietMapSessionState() {
   g_hudInfoOk.store(false, std::memory_order_release);
   g_hudInfoOkMs.store(0, std::memory_order_relaxed);
-  g_pendingH50Reply.store(false, std::memory_order_release);
+  g_h50RxSeen.store(false, std::memory_order_release);
+  g_subH50SinceMs.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> guard(g_h50ReplyMutex);
+    g_h50ReplyQueue.reset();
+  }
   g_h50StickySignCode.store(vmhud::kSignNone, std::memory_order_release);
   g_h50HsMask.store(0, std::memory_order_relaxed);
   g_rxH50.reset();
@@ -549,7 +568,7 @@ static void resetVietMapSessionState() {
 struct ServerCB : NimBLEServerCallbacks {
   void onConnect(NimBLEServer *server, NimBLEConnInfo &conn) override {
     if (server != nullptr) {
-      server->updateConnParams(conn.getConnHandle(), 12, 24, 0, 200);
+      server->updateConnParams(conn.getConnHandle(), 12, 24, 0, 400);
     }
     if (!g_connected.load(std::memory_order_acquire)) {
       g_conn.store(conn.getConnHandle(), std::memory_order_release);
@@ -557,7 +576,12 @@ struct ServerCB : NimBLEServerCallbacks {
       g_connected.store(true, std::memory_order_release);
       g_hudInfoOk.store(false, std::memory_order_relaxed);
       g_hudInfoOkMs.store(0, std::memory_order_relaxed);
-      g_pendingH50Reply.store(false, std::memory_order_relaxed);
+      g_h50RxSeen.store(false, std::memory_order_release);
+      g_subH50SinceMs.store(0, std::memory_order_relaxed);
+      {
+        std::lock_guard<std::mutex> guard(g_h50ReplyMutex);
+        g_h50ReplyQueue.reset();
+      }
       g_h50HsMask.store(0, std::memory_order_relaxed);
       g_subH50.store(false, std::memory_order_relaxed);
       g_vmUnsubWatchdogActive.store(false, std::memory_order_relaxed);
@@ -632,6 +656,9 @@ struct SubscribeCB : NimBLECharacteristicCallbacks {
     }
     const bool nowVmSub = g_subH50.load(std::memory_order_relaxed);
     if (nowVmSub) {
+      if (!wasVmSub) {
+        g_subH50SinceMs.store(millis(), std::memory_order_relaxed);
+      }
       g_vmUnsubWatchdogActive.store(false, std::memory_order_release);
     } else if (wasVmSub && !nowVmSub) {
       resetVietMapSessionState();
@@ -738,6 +765,7 @@ static void applyAdvertising() {
 }
 
 void setup() {
+  Serial.setRxBufferSize(2048);
   Serial.begin(115200);
   Serial.setTxTimeoutMs(10);
   delay(400);
@@ -815,20 +843,30 @@ static int b64Val(char c) {
 }
 
 static size_t decodeBase64Chunk(const char *src, uint8_t *dst, size_t dstCap) {
+  if (!src) return 0;
+  const size_t len = strlen(src);
+  if (len == 0 || (len % 4u) != 0u) return 0;
+
   size_t out = 0;
   uint32_t acc = 0;
   int bits = 0;
-  for (size_t i = 0; src[i] != '\0'; ++i) {
-    if (src[i] == '=') break;
-    const int v = b64Val(src[i]);
-    if (v < 0) continue;
+  bool seenPad = false;
+  for (size_t i = 0; i < len; ++i) {
+    const char c = src[i];
+    if (c == '=') {
+      if (i < len - 2u) return 0;
+      seenPad = true;
+      continue;
+    }
+    if (seenPad) return 0;
+    const int v = b64Val(c);
+    if (v < 0) return 0;
     acc = (acc << 6) | static_cast<uint32_t>(v);
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
-      if (out < dstCap) {
-        dst[out++] = static_cast<uint8_t>((acc >> bits) & 0xFFu);
-      }
+      if (out >= dstCap) return 0;
+      dst[out++] = static_cast<uint8_t>((acc >> bits) & 0xFFu);
     }
   }
   return out;
@@ -882,6 +920,11 @@ static void processCmuSerial() {
     char c = (char)Serial.read();
     if (c == '\r') continue;
     if (c == '\n') {
+      if (g_cmuRxDiscard) {
+        g_cmuRxDiscard = false;
+        g_cmuRxLen = 0;
+        continue;
+      }
       g_cmuRxBuf[g_cmuRxLen] = '\0';
       if (g_cmuRxLen > 0 && strncmp(g_cmuRxBuf, "CMU:", 4) == 0) {
         g_lastCmuRxMs = millis();
@@ -935,10 +978,13 @@ static void processCmuSerial() {
         }
       }
       g_cmuRxLen = 0;
+    } else if (g_cmuRxDiscard) {
+      continue;
     } else if (g_cmuRxLen + 1 < sizeof(g_cmuRxBuf)) {
       g_cmuRxBuf[g_cmuRxLen++] = c;
     } else {
       g_cmuRxLen = 0;
+      g_cmuRxDiscard = true;
     }
   }
 }
@@ -1071,13 +1117,53 @@ void loop() {
 
   // Deliver queued H50 handshake replies (0xFB / 0xFC / 0x24) strictly on loop().
   const bool vmSub = g_subH50.load(std::memory_order_relaxed);
-  if (g_pendingH50Reply.load(std::memory_order_acquire)) {
-    if (!g_connected.load(std::memory_order_relaxed)) {
-      g_pendingH50Reply.store(false, std::memory_order_release);
-    } else if (vmSub) {
-      g_pendingH50Reply.store(false, std::memory_order_release);
-      sendH50Reply(g_pendingH50Cmd.load(std::memory_order_relaxed),
-                   g_pendingH50Ts.load(std::memory_order_relaxed));
+  const bool vmRxSeen = g_h50RxSeen.load(std::memory_order_acquire);
+  const bool vmLinkReady = vmSub || vmRxSeen;
+  bool h50QueueEmpty = true;
+  if (!g_connected.load(std::memory_order_relaxed)) {
+    std::lock_guard<std::mutex> guard(g_h50ReplyMutex);
+    g_h50ReplyQueue.reset();
+  } else {
+    vmhud::H50PendingReply replyItem{};
+    bool shouldSend = false;
+    {
+      std::lock_guard<std::mutex> guard(g_h50ReplyMutex);
+      h50QueueEmpty = g_h50ReplyQueue.empty();
+      if (!h50QueueEmpty && g_h50ReplyQueue.isFrontReady(now)) {
+        const bool graceElapsed =
+            elapsedSince(now, g_connSinceMs.load(std::memory_order_relaxed)) >= kH50WriteReplyGraceMs;
+        if (vmSub || (vmRxSeen && graceElapsed)) {
+          replyItem = *g_h50ReplyQueue.front();
+          shouldSend = true;
+        }
+      }
+    }
+    if (shouldSend) {
+      const bool ok = sendH50Reply(replyItem.cmd, replyItem.timestamp);
+      std::lock_guard<std::mutex> guard(g_h50ReplyMutex);
+      if (!g_h50ReplyQueue.empty()) {
+        if (ok) {
+          g_h50ReplyQueue.pop();
+        } else if (!g_h50ReplyQueue.recordFrontFailure(now, kH50ReplyRetryMs, kH50ReplyMaxAttempts)) {
+          debugLogf("[H50] Dropped reply cmd=0x%02X after %u attempts\n",
+                    replyItem.cmd, (unsigned)kH50ReplyMaxAttempts);
+        }
+      }
+      h50QueueEmpty = g_h50ReplyQueue.empty();
+    }
+  }
+
+  // Cached-reconnect fallback when parked: if VietMap subscribed or wrote valid H50
+  // frames without sending 0x24/telemetry while stationary, promote hudInfoOk after 2s.
+  if (g_connected.load(std::memory_order_relaxed) && vmLinkReady &&
+      !g_hudInfoOk.load(std::memory_order_acquire) && h50QueueEmpty) {
+    const uint32_t refMs = vmSub ? g_subH50SinceMs.load(std::memory_order_relaxed)
+                                 : g_connSinceMs.load(std::memory_order_relaxed);
+    if (refMs != 0 && elapsedSince(now, refMs) >= kH50SubReadyFallbackMs) {
+      g_hudInfoOkMs.store(now, std::memory_order_relaxed);
+      g_hudInfoOk.store(true, std::memory_order_release);
+      g_displayDirty.store(true, std::memory_order_relaxed);
+      debugLogf("[H50] Promoted hudInfoOk via cached-reconnect fallback\n");
     }
   }
 
@@ -1089,7 +1175,7 @@ void loop() {
     }
   }
 
-  const bool vmActive = g_connected.load(std::memory_order_relaxed) && vmSub &&
+  const bool vmActive = g_connected.load(std::memory_order_relaxed) && vmLinkReady &&
                         g_hudInfoOk.load(std::memory_order_acquire);
 
   // Overspeed detection ("OVER 1" / "OVER 0") for Mazda HUD.
@@ -1189,14 +1275,13 @@ void loop() {
     debugLogf("[WAKE] FFF8 beacon stopped\n");
   }
 
-  // Enforce 1.5s lingering-ACL and 4.0s orphaned-ACL disconnect watchdogs.
+  // Enforce 1.5s lingering-ACL and 12.0s orphaned-ACL disconnect watchdogs.
   if (g_vmUnsubWatchdogActive.load(std::memory_order_acquire)) {
     if (vmSub) {
       g_vmUnsubWatchdogActive.store(false, std::memory_order_release);
     } else {
       const uint32_t unsubMs = g_vmUnsubWatchdogMs.load(std::memory_order_relaxed);
-      const uint32_t elapsed = millis() - unsubMs;
-      if (elapsed >= kVmUnsubGraceMs && elapsed < 0x80000000u) {
+      if (elapsedSince(now, unsubMs) >= kVmUnsubGraceMs) {
         g_vmUnsubWatchdogActive.store(false, std::memory_order_release);
         const uint16_t h = g_conn.load(std::memory_order_acquire);
         if (h != BLE_HS_CONN_HANDLE_NONE) {
@@ -1205,9 +1290,8 @@ void loop() {
         }
       }
     }
-  } else if (g_connected.load(std::memory_order_acquire) && !vmSub) {
-    const uint32_t connElapsed = now - g_connSinceMs.load(std::memory_order_relaxed);
-    if (connElapsed >= kVmOrphanAclGraceMs && connElapsed < 0x80000000u) {
+  } else if (g_connected.load(std::memory_order_acquire) && !vmLinkReady) {
+    if (elapsedSince(now, g_connSinceMs.load(std::memory_order_relaxed)) >= kVmOrphanAclGraceMs) {
       const uint16_t h = g_conn.load(std::memory_order_acquire);
       if (h != BLE_HS_CONN_HANDLE_NONE) {
         g_connSinceMs.store(now, std::memory_order_relaxed);

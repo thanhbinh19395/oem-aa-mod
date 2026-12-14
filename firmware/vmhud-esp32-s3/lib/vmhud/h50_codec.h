@@ -472,11 +472,14 @@ struct H50Receiver {
   void feed(const uint8_t *data, size_t n, H50AesCbcFn aes, OnFrameFn onFrame) {
     if (!data || n == 0 || !aes) return;
 
-    // Fast path: complete self-contained encrypted H50 frame in a single BLE write.
+    // Fast path: single self-contained encrypted H50 frame in one BLE write.
+    // If multiple 16-byte-aligned frames are concatenated in one write, fall through
+    // to the stream reassembly loop so subsequent frames are not dropped.
     if (len == 0 && n >= 16u && (n % 16u) == 0 && n <= Cap) {
       uint8_t plain[Cap];
       H50Frame frame;
-      if (h50DecryptAndParse(data, n, aes, plain, sizeof(plain), frame)) {
+      if (h50DecryptAndParse(data, n, aes, plain, sizeof(plain), frame) &&
+          (frame.wireLength == n || (frame.wireLength < n && (frame.wireLength % 16u) != 0))) {
         onFrame(frame);
         return;
       }
@@ -522,6 +525,70 @@ struct H50Receiver {
       len = rem;
     }
   }
+};
+
+struct H50PendingReply {
+  uint8_t  cmd       = 0;
+  uint32_t timestamp = 0;
+  uint8_t  attempts  = 0;
+  uint32_t nextTryMs = 0;
+};
+
+template <size_t Cap = 8>
+class H50ReplyQueue {
+ public:
+  void reset() {
+    head_ = 0;
+    tail_ = 0;
+    count_ = 0;
+  }
+
+  bool empty() const { return count_ == 0; }
+  size_t size() const { return count_; }
+
+  bool push(uint8_t cmd, uint32_t timestamp, uint32_t nowMs = 0) {
+    if (count_ >= Cap) return false;
+    H50PendingReply &slot = items_[tail_];
+    slot.cmd = cmd;
+    slot.timestamp = timestamp;
+    slot.attempts = 0u;
+    slot.nextTryMs = nowMs;
+    tail_ = (tail_ + 1u) % Cap;
+    ++count_;
+    return true;
+  }
+
+  const H50PendingReply *front() const {
+    return (count_ == 0) ? nullptr : &items_[head_];
+  }
+
+  bool isFrontReady(uint32_t nowMs) const {
+    const H50PendingReply *f = front();
+    return f != nullptr && static_cast<int32_t>(nowMs - f->nextTryMs) >= 0;
+  }
+
+  void pop() {
+    if (count_ == 0) return;
+    head_ = (head_ + 1u) % Cap;
+    --count_;
+  }
+
+  bool recordFrontFailure(uint32_t nowMs, uint32_t retryDelayMs, uint8_t maxAttempts) {
+    if (count_ == 0) return false;
+    H50PendingReply &f = items_[head_];
+    if (++f.attempts >= maxAttempts) {
+      pop();
+      return false;
+    }
+    f.nextTryMs = nowMs + retryDelayMs;
+    return true;
+  }
+
+ private:
+  H50PendingReply items_[Cap];
+  size_t          head_  = 0;
+  size_t          tail_  = 0;
+  size_t          count_ = 0;
 };
 
 }  // namespace vmhud

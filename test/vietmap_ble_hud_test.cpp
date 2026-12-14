@@ -799,6 +799,59 @@ int main()
             vmhud::h50ParseGpsSpeed(f, gotGps);
         });
         CHECK_EQ_U(gotGps, 74, "H50 updateGPSSpeed == 74 km/h");
+
+        // 7) Concatenated two 16-byte frames in a single BLE write
+        uint8_t q1[16];
+        uint8_t q2[16];
+        const size_t q1Len = vmhud::h50BuildEncryptedFrame(
+            vmhud::kH50CmdQuerySerial, nullptr, 0,
+            0x11111111u, q1, sizeof(q1), mockAesCbc, /*rxEndIdxMode=*/false);
+        const size_t q2Len = vmhud::h50BuildEncryptedFrame(
+            vmhud::kH50CmdQueryVersion, nullptr, 0,
+            0x22222222u, q2, sizeof(q2), mockAesCbc, /*rxEndIdxMode=*/false);
+        CHECK_EQ_U(q1Len, 16, "H50 0xFB query padded to 16 bytes");
+        CHECK_EQ_U(q2Len, 16, "H50 0xFC query padded to 16 bytes");
+        uint8_t joined[32];
+        memcpy(joined, q1, 16);
+        memcpy(joined + 16, q2, 16);
+        rx.reset();
+        uint8_t rxCmds[4] = {0};
+        size_t rxCmdCount = 0;
+        rx.feed(joined, sizeof(joined), mockAesCbc, [&](const vmhud::H50Frame &f) {
+            if (rxCmdCount < 4) rxCmds[rxCmdCount++] = f.command;
+        });
+        CHECK_EQ_U(rxCmdCount, 2, "H50Receiver decodes both concatenated 16B frames in one write");
+        CHECK_EQ_U(rxCmds[0], vmhud::kH50CmdQuerySerial, "First concatenated frame is 0xFB");
+        CHECK_EQ_U(rxCmds[1], vmhud::kH50CmdQueryVersion, "Second concatenated frame is 0xFC");
+
+        // 8) H50ReplyQueue FIFO ordering, backoff, wraparound, maxAttempts drop, and reset
+        vmhud::H50ReplyQueue<4> rq;
+        CHECK(rq.empty(), "H50ReplyQueue starts empty");
+        CHECK(rq.push(vmhud::kH50CmdQuerySerial, 101u, 1000u), "Push 0xFB");
+        CHECK(rq.push(vmhud::kH50CmdQueryVersion, 102u, 1000u), "Push 0xFC");
+        CHECK(rq.push(vmhud::kH50CmdQueryObdVersion, 103u, 1000u), "Push 0x24");
+        CHECK_EQ_U(rq.size(), 3, "H50ReplyQueue holds 3 queued replies without overwriting");
+        CHECK(rq.front() != nullptr && rq.front()->cmd == vmhud::kH50CmdQuerySerial, "FIFO front is 0xFB");
+        CHECK(rq.isFrontReady(1000u), "Front is immediately ready at enqueue time");
+
+        // Failure #1 at t=1000 with 40ms backoff, maxAttempts=2 -> stays queued until t=1040
+        CHECK(rq.recordFrontFailure(1000u, 40u, 2u), "First failure schedules retry");
+        CHECK(!rq.isFrontReady(1039u), "Not ready before backoff elapses");
+        CHECK(rq.isFrontReady(1040u), "Ready once backoff elapses");
+        // Failure #2 reaches maxAttempts=2 -> drops 0xFB, advances to 0xFC
+        CHECK(!rq.recordFrontFailure(1040u, 40u, 2u), "Second failure drops 0xFB at maxAttempts");
+        CHECK_EQ_U(rq.size(), 2, "Remaining queued replies preserved after drop");
+        CHECK(rq.front() != nullptr && rq.front()->cmd == vmhud::kH50CmdQueryVersion, "Next front is 0xFC");
+        rq.pop();
+        CHECK(rq.front() != nullptr && rq.front()->cmd == vmhud::kH50CmdQueryObdVersion, "Next front is 0x24");
+
+        // Wraparound backoff check across UINT32_MAX
+        CHECK(rq.recordFrontFailure(0xFFFFFFF0u, 40u, 3u), "Wraparound failure schedules retry past 0xFFFFFFFF");
+        CHECK(!rq.isFrontReady(0xFFFFFFFFu), "Wraparound: not ready before target");
+        CHECK(rq.isFrontReady(0x00000018u), "Wraparound: ready once wrapped target reached");
+
+        rq.reset();
+        CHECK(rq.empty() && rq.front() == nullptr, "H50ReplyQueue reset empties queue");
     }
 
     if (g_fail) {
