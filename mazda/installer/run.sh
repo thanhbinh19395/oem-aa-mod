@@ -709,6 +709,7 @@ else
         unpatch_service jciMMUI    libpatch-svcjcimmui.so
         # the CarPlay LD_LIBRARY_PATH line has no .so token; strip it explicitly
         strip_carplay_ldpath "$conf"
+        unpatch_ble_sm_file "$conf"
       fi
     done
   else
