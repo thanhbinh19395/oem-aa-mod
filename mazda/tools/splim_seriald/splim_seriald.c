@@ -61,7 +61,7 @@
 #define BRIDGE_LOG_PATH  "/tmp/carplay_bridge.log"
 #define SERIAL_LOG_PATH  "/tmp/splim_seriald.log"
 #define SERIAL_LOG_MAX   (64u * 1024u)
-#define LOG_CHUNK_RAW    180u
+#define LOG_CHUNK_RAW    144u
 #define LOG_ACK_TIMEOUT  5
 #define LOCK_PATH      "/tmp/splim_seriald.lock"
 // Abstract AF_UNIX SOCK_DGRAM endpoint listened to by blmjcicarplay (hud_send.cpp)
@@ -218,9 +218,9 @@ static void serial_send(int fd, const char *msg)
         return;
     size_t len = strlen(msg);
     size_t off = 0;
-    // Bounded non-blocking loop (<=20 ms) so 255-byte CMU:LOGD lines never
+    // Bounded non-blocking loop (<=80 ms) so CMU:LOGD lines never
     // short-write while a stalled USB CDC endpoint still can never hang the daemon.
-    for (int tries = 0; off < len && tries < 4; tries++) {
+    for (int tries = 0; off < len && tries < 16; tries++) {
         ssize_t w = write(fd, msg + off, len - off);
         if (w > 0) {
             off += (size_t)w;
