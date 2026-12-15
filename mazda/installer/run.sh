@@ -496,8 +496,42 @@ then
   # ============================================================
   # INSTALL
   # ============================================================
+  HAS_CMU_BLE=0
+  if [ -f "${MYDIR}/vmhud_bled" ] &&
+     [ -f "${MYDIR}/tpmsbt" ] &&
+     [ -f "${MYDIR}/vmhud_ble_before_bds.sh" ] &&
+     [ -f "${MYDIR}/vmhud_ble_early.sh" ] &&
+     [ -f "${MYDIR}/vmhud_ble_start.sh" ]; then
+    HAS_CMU_BLE=1
+  fi
+  HAS_ESP32=0
+  if [ -f "${MYDIR}/splim_seriald" ] && [ -f "${MYDIR}/splim_seriald_start.sh" ]; then
+    HAS_ESP32=1
+  fi
+
+  BRIDGE_MODE="none"
+  if includes_carplay; then
+    if [ "$HAS_CMU_BLE" -eq 1 ] && [ "$HAS_ESP32" -eq 1 ]; then
+      /jci/tools/jci-dialog --question \
+        --title="oem-aa-mod - VietMap Bridge" \
+        --text="Choose VietMap HUD bridge:\n• CMU BLE: Built-in Mazda Bluetooth (no ESP32)\n• ESP32 USB: External ESP32 via USB" \
+        --ok-label="CMU BLE" \
+        --cancel-label="ESP32 USB"
+      if [ $? -eq 0 ]; then
+        BRIDGE_MODE="cmu"
+      else
+        BRIDGE_MODE="esp32"
+      fi
+    elif [ "$HAS_CMU_BLE" -eq 1 ]; then
+      BRIDGE_MODE="cmu"
+    elif [ "$HAS_ESP32" -eq 1 ]; then
+      BRIDGE_MODE="esp32"
+    fi
+  fi
+
   exec > "${MYDIR}/logs/install${LOG_SUFFIX}.log" 2>&1
   echo "=== oem-aa-mod ${MODE_LABEL} install start ==="
+  echo "Selected VietMap bridge mode: ${BRIDGE_MODE}"
 
   /jci/tools/jci-dialog --info --title="oem-aa-mod - ${MODE_LABEL}" --text="Installing ${MODE_LABEL}...\nDo not remove USB drive." --no-cancel &
 
@@ -523,67 +557,75 @@ then
   cp "${MYDIR}/resources/libpatch.conf" "${MOD_DIR}/" && echo "libpatch.conf has been copied"
   chmod 0644 "${MOD_DIR}"/libpatch-*.so
 
-  # --- Install on-CMU BLE bridge (vmhud_bled + tpmsbt) or fallback splim_seriald ---
-  if includes_carplay &&
-     [ -f "${MYDIR}/vmhud_bled" ] &&
-     [ -f "${MYDIR}/tpmsbt" ] &&
-     [ -f "${MYDIR}/vmhud_ble_before_bds.sh" ] &&
-     [ -f "${MYDIR}/vmhud_ble_early.sh" ] &&
-     [ -f "${MYDIR}/vmhud_ble_start.sh" ]; then
-    if check_bds_uart_ok; then
-      echo "--- installing on-CMU BLE bridge (vmhud-ble) ---"
-      BLE_DIR="/data_persist/vmhud-ble"
-      mkdir -p "$BLE_DIR"
-      cp "${MYDIR}/tpmsbt" "${BLE_DIR}/tpmsbt"
-      cp "${MYDIR}/vmhud_bled" "${BLE_DIR}/vmhud_bled"
-      cp "${MYDIR}/vmhud_ble_early.sh" "${BLE_DIR}/early.sh"
-      chmod 0755 "${BLE_DIR}/tpmsbt" "${BLE_DIR}/vmhud_bled"
-      chmod 0644 "${BLE_DIR}/early.sh"
-      printf '0\n' > "${BLE_DIR}/boot_strikes"
-      : > "${BLE_DIR}/enable-auto"
-      chmod 0644 "${BLE_DIR}/boot_strikes" "${BLE_DIR}/enable-auto"
-
-      cp "${MYDIR}/vmhud_ble_before_bds.sh" /jci/scripts/vmhud-ble-before-bds.sh
-      cp "${MYDIR}/vmhud_ble_start.sh" /jci/scripts/vmhud-ble-start.sh
-      chmod 0755 /jci/scripts/vmhud-ble-before-bds.sh /jci/scripts/vmhud-ble-start.sh
-
-      ble_sm_ok=1
-      for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do
-        [ -f "$conf" ] || continue
-        if patch_ble_sm_file "$conf"; then
-          echo "  vmhud-ble: patched ${conf}"
-        else
-          echo "  WARNING: failed to patch ${conf} for vmhud-ble; disabling enable-auto"
-          ble_sm_ok=0
-        fi
-      done
-      if [ "$ble_sm_ok" -eq 0 ]; then
-        rm -f "${BLE_DIR}/enable-auto"
-        for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do
-          unpatch_ble_sm_file "$conf"
-        done
-      else
-        # Disable splim_seriald startup hook so both writers never compete for /tmp/splim.
-        killall -q splim_seriald 2>/dev/null || true
-        rm -f /data_persist/splim_seriald_start.sh "${MOD_DIR}/splim_seriald"
-        echo "  vmhud-ble installed (boot_strikes=0)"
-      fi
-    else
-      echo "WARNING: BdsConfiguration.xml unsupported for vmhud-ble; skipping on-CMU BLE"
-      if [ -f "${MYDIR}/splim_seriald" ]; then
-        cp "${MYDIR}/splim_seriald" "${MOD_DIR}/" && echo "splim_seriald has been copied"
-        chmod 0755 "${MOD_DIR}/splim_seriald"
-        cp "${MYDIR}/splim_seriald_start.sh" /data_persist/ && echo "splim_seriald_start.sh has been copied"
-        chmod 0755 /data_persist/splim_seriald_start.sh
-      fi
+  install_splim_seriald() {
+    if [ "$HAS_ESP32" -eq 1 ]; then
+      cp "${MYDIR}/splim_seriald" "${MOD_DIR}/" && echo "splim_seriald has been copied"
+      chmod 0755 "${MOD_DIR}/splim_seriald"
+      cp "${MYDIR}/splim_seriald_start.sh" /data_persist/ && echo "splim_seriald_start.sh has been copied"
+      chmod 0755 /data_persist/splim_seriald_start.sh
     fi
-  elif includes_carplay && [ -f "${MYDIR}/splim_seriald" ]; then
-    cp "${MYDIR}/splim_seriald" "${MOD_DIR}/" && echo "splim_seriald has been copied"
-    chmod 0755 "${MOD_DIR}/splim_seriald"
-    cp "${MYDIR}/splim_seriald_start.sh" /data_persist/ && echo "splim_seriald_start.sh has been copied"
-    chmod 0755 /data_persist/splim_seriald_start.sh
-  elif includes_carplay; then
-    echo "splim_seriald / vmhud_bled not in payload, skipping"
+  }
+
+  remove_vmhud_ble() {
+    killall -q vmhud_bled 2>/dev/null || true
+    for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do
+      [ -f "$conf" ] && unpatch_ble_sm_file "$conf"
+    done
+    rm -rf /data_persist/vmhud-ble
+    rm -f /jci/scripts/vmhud-ble-before-bds.sh /jci/scripts/vmhud-ble-start.sh
+  }
+
+  # --- Install VietMap bridge (user-selected CMU BLE or ESP32 USB) --------
+  if includes_carplay; then
+    if [ "$BRIDGE_MODE" = "cmu" ]; then
+      if check_bds_uart_ok; then
+        echo "--- installing on-CMU BLE bridge (vmhud-ble) ---"
+        BLE_DIR="/data_persist/vmhud-ble"
+        mkdir -p "$BLE_DIR"
+        cp "${MYDIR}/tpmsbt" "${BLE_DIR}/tpmsbt"
+        cp "${MYDIR}/vmhud_bled" "${BLE_DIR}/vmhud_bled"
+        cp "${MYDIR}/vmhud_ble_early.sh" "${BLE_DIR}/early.sh"
+        chmod 0755 "${BLE_DIR}/tpmsbt" "${BLE_DIR}/vmhud_bled"
+        chmod 0644 "${BLE_DIR}/early.sh"
+        printf '0\n' > "${BLE_DIR}/boot_strikes"
+        : > "${BLE_DIR}/enable-auto"
+        chmod 0644 "${BLE_DIR}/boot_strikes" "${BLE_DIR}/enable-auto"
+
+        cp "${MYDIR}/vmhud_ble_before_bds.sh" /jci/scripts/vmhud-ble-before-bds.sh
+        cp "${MYDIR}/vmhud_ble_start.sh" /jci/scripts/vmhud-ble-start.sh
+        chmod 0755 /jci/scripts/vmhud-ble-before-bds.sh /jci/scripts/vmhud-ble-start.sh
+
+        ble_sm_ok=1
+        for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do
+          [ -f "$conf" ] || continue
+          if patch_ble_sm_file "$conf"; then
+            echo "  vmhud-ble: patched ${conf}"
+          else
+            echo "  WARNING: failed to patch ${conf} for vmhud-ble; disabling enable-auto"
+            ble_sm_ok=0
+          fi
+        done
+        if [ "$ble_sm_ok" -eq 0 ]; then
+          remove_vmhud_ble
+          install_splim_seriald
+        else
+          # Disable splim_seriald startup hook so both writers never compete for /tmp/splim.
+          killall -q splim_seriald 2>/dev/null || true
+          rm -f /data_persist/splim_seriald_start.sh "${MOD_DIR}/splim_seriald"
+          echo "  vmhud-ble installed (boot_strikes=0)"
+        fi
+      else
+        echo "WARNING: BdsConfiguration.xml unsupported for vmhud-ble; skipping on-CMU BLE"
+        remove_vmhud_ble
+        install_splim_seriald
+      fi
+    elif [ "$BRIDGE_MODE" = "esp32" ]; then
+      echo "--- installing ESP32 USB bridge (splim_seriald) ---"
+      remove_vmhud_ble
+      install_splim_seriald
+    else
+      echo "splim_seriald / vmhud_bled not in payload, skipping"
+    fi
   fi
 
   # --- Patch each service independently (WCP-safe) -----------------------
