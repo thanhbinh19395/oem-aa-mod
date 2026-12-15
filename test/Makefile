@@ -64,7 +64,7 @@ HUD_DIR       := ../mazda/patches/blmjciaapa/hud
 HOST_CXXFLAGS := -std=gnu++11 -O2 -Wall -Wextra -I$(HUD_DIR) -I../mazda/patches
 
 BUILD := build
-TOOLS := gsi_test lane_test nav16_test nav_carplay_test vietmap_ble_hud_test
+TOOLS := gsi_test lane_test nav16_test nav_carplay_test vietmap_ble_hud_test vmhud_bled_test
 BINS  := $(addprefix $(BUILD)/,$(TOOLS))
 
 .PHONY: all clean $(TOOLS)
@@ -89,6 +89,10 @@ $(BUILD)/nav_carplay_test: nav_carplay_test.cpp ../mazda/patches/blmjcicarplay/n
 # vietmap_ble_hud_test is a HOST binary — exercises ESP32 BLE CMD 0x40 codec & arrow classifier.
 $(BUILD)/vietmap_ble_hud_test: vietmap_ble_hud_test.cpp | $(BUILD)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -I../firmware/vmhud-esp32-s3/lib/vmhud $^ -o $@ -lm
+
+# vmhud_bled_test is a HOST binary — exercises on-CMU AES-128-CBC, GATT server, HCI, and H50/CPH engine.
+$(BUILD)/vmhud_bled_test: vmhud_bled_test.cpp | $(BUILD)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -I../mazda/tools/vmhud_bled -I../firmware/vmhud-esp32-s3/lib/vmhud $^ -o $@
 
 # Convenience: `make gsi_test` builds build/gsi_test.
 $(TOOLS): %: $(BUILD)/%

@@ -243,6 +243,134 @@ restore_orig() {
   return 1
 }
 
+# patch_ble_sm_file <sm-conf-path>
+# Idempotently inserts vmhud_ble_before_bds, adds its dependency to bds, and
+# inserts vmhud_ble_receiver after bds. Validates balanced <service> tags and
+# exact single bds/stage_3 declarations before replacing.
+patch_ble_sm_file() {
+  c="$1"
+  [ -f "$c" ] || return 0
+  bak_orig "$c"
+  awk '
+    BEGIN {
+      in_cmt = 0; in_ble = 0; in_bds = 0; bds_cnt = 0; st3_cnt = 0; svc_depth = 0; err = 0;
+    }
+    {
+      raw = $0;
+      s = raw;
+      if (in_cmt) {
+        if (index(s, "-->")) { in_cmt = 0; sub(/^.*-->/, "", s); }
+        else { print raw; next; }
+      }
+      while (index(s, "<!--")) {
+        pre = substr(s, 1, index(s, "<!--") - 1);
+        rest = substr(s, index(s, "<!--") + 4);
+        if (index(rest, "-->")) {
+          sub(/^.*-->/, "", rest);
+          s = pre rest;
+        } else {
+          in_cmt = 1;
+          s = pre;
+          break;
+        }
+      }
+      if (s ~ /<service[[:space:]>]/) {
+        if (index(s, "name=\"vmhud_ble_before_bds\"") || index(s, "name=\"vmhud_ble_receiver\"")) {
+          in_ble = 1;
+          if (s ~ /\/>[[:space:]]*$/) in_ble = 0;
+          next;
+        }
+        if (s !~ /\/>[[:space:]]*$/) svc_depth++;
+        if (index(s, "name=\"stage_3\"")) st3_cnt++;
+        if (index(s, "name=\"bds\"")) {
+          bds_cnt++;
+          in_bds = 1;
+          print "        <service type=\"process\" name=\"vmhud_ble_before_bds\" path=\"/jci/scripts/vmhud-ble-before-bds.sh\" autorun=\"yes\" user_account=\"root\" reset_board=\"no\" retry_count=\"0\" args=\"\" ready_flag=\"/tmp/vmhud_ble_before_bds.ready\" exit_allowed=\"yes\" started_after_exit_allowed=\"yes\">";
+          print "            <dependency type=\"service\" value=\"stage_3\"/>";
+          print "        </service>";
+        }
+        print raw;
+        next;
+      }
+      if (in_ble) {
+        if (s ~ /<\/service[[:space:]]*>/) in_ble = 0;
+        next;
+      }
+      if (in_bds && s ~ /<dependency[[:space:]].*value="vmhud_ble_before_bds"/) {
+        next;
+      }
+      if (s ~ /<\/service[[:space:]]*>/) {
+        svc_depth--;
+        if (svc_depth < 0) err = 1;
+        if (in_bds) {
+          print "            <dependency type=\"service\" value=\"vmhud_ble_before_bds\"/>";
+          print raw;
+          print "        <service type=\"process\" name=\"vmhud_ble_receiver\" path=\"/jci/scripts/vmhud-ble-start.sh\" autorun=\"yes\" user_account=\"root\" reset_board=\"no\" retry_count=\"0\" args=\"\" exit_allowed=\"yes\">";
+          print "            <dependency type=\"service\" value=\"bds\"/>";
+          print "        </service>";
+          in_bds = 0;
+          next;
+        }
+      }
+      print raw;
+    }
+    END {
+      if (err || in_cmt || in_ble || in_bds || svc_depth != 0 || bds_cnt != 1 || st3_cnt != 1) exit 1;
+    }
+  ' "$c" > /tmp/oaam.ble.new &&
+  grep -q 'name="vmhud_ble_before_bds"' /tmp/oaam.ble.new &&
+  grep -q 'name="vmhud_ble_receiver"' /tmp/oaam.ble.new &&
+  safe_replace /tmp/oaam.ble.new "$c"
+  rc=$?
+  rm -f /tmp/oaam.ble.new
+  return $rc
+}
+
+# unpatch_ble_sm_file <sm-conf-path>
+unpatch_ble_sm_file() {
+  c="$1"
+  [ -f "$c" ] || return 0
+  if ! grep -q "vmhud_ble_" "$c"; then
+    return 0
+  fi
+  awk '
+    BEGIN { in_ble = 0; in_bds = 0; }
+    /<service[[:space:]>]/ {
+      if (index($0, "name=\"vmhud_ble_before_bds\"") || index($0, "name=\"vmhud_ble_receiver\"")) {
+        in_ble = 1;
+        if ($0 ~ /\/>[[:space:]]*$/) in_ble = 0;
+        next;
+      }
+      if (index($0, "name=\"bds\"")) in_bds = 1;
+    }
+    in_ble {
+      if (/<\/service[[:space:]]*>/) in_ble = 0;
+      next;
+    }
+    in_bds && /<dependency[[:space:]].*value="vmhud_ble_before_bds"/ {
+      next;
+    }
+    /<\/service[[:space:]]*>/ {
+      if (in_bds) in_bds = 0;
+    }
+    { print }
+  ' "$c" > /tmp/oaam.ble.clean && safe_replace /tmp/oaam.ble.clean "$c"
+  rm -f /tmp/oaam.ble.clean
+}
+
+# check_bds_uart_ok — verifies stock /jci/bds/BdsConfiguration.xml (or active RAM mux bind)
+check_bds_uart_ok() {
+  bds="/jci/bds/BdsConfiguration.xml"
+  [ -f "$bds" ] || return 1
+  if awk '$2 == "/jci/bds" || $2 == "/jci/bds/BdsConfiguration.xml" { hit=1 } END { exit !hit }' /proc/mounts 2>/dev/null; then
+    [ -f /tmp/vmhud-ble/waa-coexist.ready ] && cmp -s "$bds" /tmp/vmhud-ble/BdsConfiguration.xml
+    return $?
+  fi
+  grep -Eq '<transport[[:space:]].*transportType="UART".*initialBaudRate="115200"' "$bds" &&
+    grep -Fq 'serPort="/dev/ttymxc3"' "$bds" &&
+    grep -Fq 'phyport="/dev/ttymxc3"' "$bds"
+}
+
 # --- Handle SSH action directly without asking Install/Uninstall ---
 if [ "$MODE" = "ssh" ]; then
   exec > "${MYDIR}/logs/enable_ssh.log" 2>&1
@@ -395,16 +523,67 @@ then
   cp "${MYDIR}/resources/libpatch.conf" "${MOD_DIR}/" && echo "libpatch.conf has been copied"
   chmod 0644 "${MOD_DIR}"/libpatch-*.so
 
-  # --- Install ESP32 USB serial → splim daemon (splim_seriald) -----------
-  # VietMap path: BLE HUD emulator → CDC "SPLIM N" → /data_persist/splim.
-  # Automatically launched when carplay_speed_limit=true.
-  if includes_carplay && [ -f "${MYDIR}/splim_seriald" ]; then
+  # --- Install on-CMU BLE bridge (vmhud_bled + tpmsbt) or fallback splim_seriald ---
+  if includes_carplay &&
+     [ -f "${MYDIR}/vmhud_bled" ] &&
+     [ -f "${MYDIR}/tpmsbt" ] &&
+     [ -f "${MYDIR}/vmhud_ble_before_bds.sh" ] &&
+     [ -f "${MYDIR}/vmhud_ble_early.sh" ] &&
+     [ -f "${MYDIR}/vmhud_ble_start.sh" ]; then
+    if check_bds_uart_ok; then
+      echo "--- installing on-CMU BLE bridge (vmhud-ble) ---"
+      BLE_DIR="/data_persist/vmhud-ble"
+      mkdir -p "$BLE_DIR"
+      cp "${MYDIR}/tpmsbt" "${BLE_DIR}/tpmsbt"
+      cp "${MYDIR}/vmhud_bled" "${BLE_DIR}/vmhud_bled"
+      cp "${MYDIR}/vmhud_ble_early.sh" "${BLE_DIR}/early.sh"
+      chmod 0755 "${BLE_DIR}/tpmsbt" "${BLE_DIR}/vmhud_bled"
+      chmod 0644 "${BLE_DIR}/early.sh"
+      printf '0\n' > "${BLE_DIR}/boot_strikes"
+      : > "${BLE_DIR}/enable-auto"
+      chmod 0644 "${BLE_DIR}/boot_strikes" "${BLE_DIR}/enable-auto"
+
+      cp "${MYDIR}/vmhud_ble_before_bds.sh" /jci/scripts/vmhud-ble-before-bds.sh
+      cp "${MYDIR}/vmhud_ble_start.sh" /jci/scripts/vmhud-ble-start.sh
+      chmod 0755 /jci/scripts/vmhud-ble-before-bds.sh /jci/scripts/vmhud-ble-start.sh
+
+      ble_sm_ok=1
+      for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do
+        [ -f "$conf" ] || continue
+        if patch_ble_sm_file "$conf"; then
+          echo "  vmhud-ble: patched ${conf}"
+        else
+          echo "  WARNING: failed to patch ${conf} for vmhud-ble; disabling enable-auto"
+          ble_sm_ok=0
+        fi
+      done
+      if [ "$ble_sm_ok" -eq 0 ]; then
+        rm -f "${BLE_DIR}/enable-auto"
+        for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do
+          unpatch_ble_sm_file "$conf"
+        done
+      else
+        # Disable splim_seriald startup hook so both writers never compete for /tmp/splim.
+        killall -q splim_seriald 2>/dev/null || true
+        rm -f /data_persist/splim_seriald_start.sh "${MOD_DIR}/splim_seriald"
+        echo "  vmhud-ble installed (boot_strikes=0)"
+      fi
+    else
+      echo "WARNING: BdsConfiguration.xml unsupported for vmhud-ble; skipping on-CMU BLE"
+      if [ -f "${MYDIR}/splim_seriald" ]; then
+        cp "${MYDIR}/splim_seriald" "${MOD_DIR}/" && echo "splim_seriald has been copied"
+        chmod 0755 "${MOD_DIR}/splim_seriald"
+        cp "${MYDIR}/splim_seriald_start.sh" /data_persist/ && echo "splim_seriald_start.sh has been copied"
+        chmod 0755 /data_persist/splim_seriald_start.sh
+      fi
+    fi
+  elif includes_carplay && [ -f "${MYDIR}/splim_seriald" ]; then
     cp "${MYDIR}/splim_seriald" "${MOD_DIR}/" && echo "splim_seriald has been copied"
     chmod 0755 "${MOD_DIR}/splim_seriald"
     cp "${MYDIR}/splim_seriald_start.sh" /data_persist/ && echo "splim_seriald_start.sh has been copied"
     chmod 0755 /data_persist/splim_seriald_start.sh
   elif includes_carplay; then
-    echo "splim_seriald not in payload, skipping"
+    echo "splim_seriald / vmhud_bled not in payload, skipping"
   fi
 
   # --- Patch each service independently (WCP-safe) -----------------------
@@ -505,6 +684,7 @@ else
       do
         [ -f "$conf" ] || continue
         strip_carplay_ldpath "$conf"
+        unpatch_ble_sm_file "$conf"
       done
     fi
     for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf
@@ -558,7 +738,7 @@ else
     done
   fi
 
-  # --- Remove the speed-limit UDP / serial daemons -----------------------
+  # --- Remove the speed-limit UDP / serial / BLE daemons ----------------
   if includes_carplay
   then
     killall -q splim_udpd 2>/dev/null
@@ -567,11 +747,15 @@ else
     killall -q splim_seriald 2>/dev/null
     rm -f "${MOD_DIR}/splim_seriald" && echo "Removed splim_seriald"
     rm -f /data_persist/splim_seriald_start.sh && echo "Removed splim_seriald_start.sh"
+    killall -q vmhud_bled 2>/dev/null || true
+    rm -rf /data_persist/vmhud-ble && echo "Removed /data_persist/vmhud-ble"
+    rm -f /jci/scripts/vmhud-ble-before-bds.sh /jci/scripts/vmhud-ble-start.sh && echo "Removed vmhud-ble boot scripts"
     rm -f /data_persist/splim_seriald.lock /data_persist/splim /data_persist/splim.tmp \
-          /tmp/splim_seriald.lock /tmp/splim /tmp/splim.tmp \
+          /tmp/splim_seriald.lock /tmp/vmhud_bled.lock /tmp/splim /tmp/splim.tmp \
           /tmp/splim_over /tmp/splim_over.tmp \
           /tmp/vmnav /tmp/vmnav.tmp \
-          /tmp/vmnextsplim /tmp/vmnextsplim.tmp
+          /tmp/vmnextsplim /tmp/vmnextsplim.tmp \
+          /tmp/vmhud_debug /tmp/vmhud_debug.tmp
   fi
 
   # Shared Audio Off fallback stays while any AA/CarPlay shim remains.

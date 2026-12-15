@@ -80,6 +80,32 @@ unpatch_conf() {
       fi
     done
     strip_carplay_ldpath "$conf"
+    if grep -q "vmhud_ble_" "$conf"; then
+      awk '
+        BEGIN { in_ble = 0; in_bds = 0; }
+        /<service[[:space:]>]/ {
+          if (index($0, "name=\"vmhud_ble_before_bds\"") || index($0, "name=\"vmhud_ble_receiver\"")) {
+            in_ble = 1;
+            if ($0 ~ /\/>[[:space:]]*$/) in_ble = 0;
+            next;
+          }
+          if (index($0, "name=\"bds\"")) in_bds = 1;
+        }
+        in_ble {
+          if (/<\/service[[:space:]]*>/) in_ble = 0;
+          next;
+        }
+        in_bds && /<dependency[[:space:]].*value="vmhud_ble_before_bds"/ {
+          next;
+        }
+        /<\/service[[:space:]]*>/ {
+          if (in_bds) in_bds = 0;
+        }
+        { print }
+      ' "$conf" > /tmp/oaam.ble.clean && safe_replace /tmp/oaam.ble.clean "$conf"
+      rm -f /tmp/oaam.ble.clean
+      echo "  removed vmhud_ble_* entries from ${conf}"
+    fi
   fi
 
   # Restore OEM watchdog reset behavior
@@ -131,10 +157,11 @@ fi
 # 5. Stop running daemons and remove mod files
 # ---------------------------------------------------------------------------
 echo "--- Removing mod files and daemons ---"
-killall -9 splim_seriald splim_udpd 2>/dev/null
-rm -rf /data_persist/oem-aa-mod
-rm -f /data_persist/splim*
-rm -f /tmp/hud-up-lock
+killall -9 splim_seriald splim_udpd vmhud_bled 2>/dev/null
+rm -rf /data_persist/oem-aa-mod /data_persist/vmhud-ble
+rm -f /jci/scripts/vmhud-ble-before-bds.sh /jci/scripts/vmhud-ble-start.sh
+rm -f /data_persist/splim* /data_persist/splim_seriald_start.sh /data_persist/splim_udpd_start.sh
+rm -f /tmp/hud-up-lock /tmp/vmhud_bled.lock /tmp/splim_seriald.lock /tmp/splim* /tmp/vmnav* /tmp/vmnextsplim* /tmp/vmhud_debug*
 
 echo "=== Auto-Revert Complete: Stock system restored successfully ==="
 sync

@@ -173,6 +173,25 @@ $(SPLIM_SERIAL_BIN): $(SPLIM_SERIAL_SRC)
 	$(CC) --sysroot=$(SYSROOT) -march=armv7-a -mtune=cortex-a9 -mfpu=neon \
 	      -O2 -std=gnu11 -Wall -Wextra -s -o $@ $<
 
+# --- vmhud_bled: On-CMU BLE GATT bridge (tpmsbt ttyLE → /tmp/splim & FFF8) ---
+VMHUD_BLED_SRC     := tools/vmhud_bled/vmhud_bled.cpp
+VMHUD_BLED_HDRS    := $(wildcard tools/vmhud_bled/*.h) \
+                      ../firmware/vmhud-esp32-s3/lib/vmhud/h50_codec.h \
+                      ../firmware/vmhud-esp32-s3/lib/vmhud/cph_telemetry.h
+VMHUD_BLED_BIN     := $(RELEASE_DIR)/vmhud_bled
+TPMSBT_BIN         := tools/vmhud_bled/prebuilt/tpmsbt
+VMHUD_BLED_SCRIPTS := tools/vmhud_bled/scripts/vmhud_ble_before_bds.sh \
+                      tools/vmhud_bled/scripts/vmhud_ble_early.sh \
+                      tools/vmhud_bled/scripts/vmhud_ble_start.sh
+
+.PHONY: vmhud_bled
+vmhud_bled: $(VMHUD_BLED_BIN)
+
+$(VMHUD_BLED_BIN): $(VMHUD_BLED_SRC) $(VMHUD_BLED_HDRS)
+	@mkdir -p $(@D)
+	$(CXX) -std=c++11 --sysroot=$(SYSROOT) -march=armv7-a -mtune=cortex-a9 -mfpu=neon \
+	       -O2 -Wall -Wextra -s -I../firmware/vmhud-esp32-s3/lib/vmhud $< -o $@ -lrt
+
 # --- USB installer package -------------------------------------------------
 # `make installer` stages a self-contained, ready-to-copy USB payload with
 # all exploit files, scripts, UI assets, and shims.
@@ -188,12 +207,13 @@ define stage_installer
 	cp -r $(RESOURCES_SRC) $(2)/resources
 	cp $(1) $(2)/
 	cp $(SPLIM_SERIAL_BIN) $(SPLIM_SERIAL_START) $(2)/
+	cp $(VMHUD_BLED_BIN) $(TPMSBT_BIN) $(VMHUD_BLED_SCRIPTS) $(2)/
 	touch $(2)/"$$(awk -v f=%c 'BEGIN{s=f f f f f f f f f f f f f f f f f f f;system(sprintf(s,115,104,32,47,109,110,116,47,115,100,91,97,98,99,100,93,49,47,116))}').up"
 	touch $(2)/"$$(awk -v f=%c 'BEGIN{s=f f f f f f f f f f f f f f f f f f f f f f f;system(sprintf(s,115,104,32,47,116,109,112,47,109,110,116,47,115,100,91,97,98,99,100,93,49,47,116))}').up"
 endef
 
 .PHONY: installer
-installer: release splim_seriald
+installer: release splim_seriald vmhud_bled
 	$(call stage_installer,$(RELEASE_LIBS),$(USB_DIR))
 	@echo "USB installer staged in $(USB_DIR)/ — copy contents to USB root or run make_usb.sh."
 

@@ -199,6 +199,15 @@ elif [ -d "$REPO_ROOT" ]; then
        -exec cp -f {} "$TARGET_MOUNT/" \; 2>/dev/null || true
 fi
 
+for f in vmhud_bled tpmsbt vmhud_ble_before_bds.sh vmhud_ble_early.sh vmhud_ble_start.sh; do
+  if [ -f "$SCRIPT_DIR/$f" ]; then
+    cp -f "$SCRIPT_DIR/$f" "$TARGET_MOUNT/" 2>/dev/null || true
+  elif [ -d "$REPO_ROOT" ]; then
+    found=$(find "$REPO_ROOT/mazda" -maxdepth 6 -type f -name "$f" | head -n 1)
+    [ -n "$found" ] && cp -f "$found" "$TARGET_MOUNT/" 2>/dev/null || true
+  fi
+done
+
 # -----------------------------------------------------------------------------
 # 3. Tạo 2 file .up khai thác lỗ hổng CVE-2024-8359
 # -----------------------------------------------------------------------------
