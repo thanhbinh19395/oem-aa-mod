@@ -190,7 +190,7 @@ vmhud_bled: $(VMHUD_BLED_BIN)
 $(VMHUD_BLED_BIN): $(VMHUD_BLED_SRC) $(VMHUD_BLED_HDRS)
 	@mkdir -p $(@D)
 	$(CXX) -std=c++11 --sysroot=$(SYSROOT) -march=armv7-a -mtune=cortex-a9 -mfpu=neon \
-	       -O2 -Wall -Wextra -s -I../firmware/vmhud-esp32-s3/lib/vmhud $< -o $@ -lrt
+	       -Os -Wall -Wextra -s -I../firmware/vmhud-esp32-s3/lib/vmhud $< -o $@ -lrt
 
 # --- USB installer package -------------------------------------------------
 # `make installer` stages a self-contained, ready-to-copy USB payload with

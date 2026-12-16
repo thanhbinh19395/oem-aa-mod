@@ -43,7 +43,7 @@ constexpr const char *kDebugFlagPath   = "/tmp/vmhud_debug";
 constexpr const char *kDebugFlagTmp    = "/tmp/vmhud_debug.tmp";
 constexpr const char *kBridgeLogPath   = "/tmp/carplay_bridge.log";
 constexpr const char *kBledLogPath     = "/tmp/vmhud_bled.log";
-constexpr size_t      kBledLogMax      = 64u * 1024u;
+constexpr size_t      kBledLogMax      = 32u * 1024u;
 constexpr const char *kLockPath        = "/tmp/vmhud_bled.lock";
 constexpr const char *kHudWakeSockName = "vmhud_hud";
 constexpr const char *kDefaultTtyLe    = "/tmp/vmhud-ble/ttyLE";
@@ -53,6 +53,7 @@ int g_lockFd = -1;
 int g_wakeFd = -1;
 int g_logFd = -1;
 bool g_debugEnabled = false;
+uint8_t g_h50RxLogged = 0;
 
 void onSignal(int /*sig*/) { g_stop = 1; }
 
@@ -309,7 +310,8 @@ void cbSendAtt(void *ctx, const uint8_t *pdu, size_t len) {
 
 void cbH50Write(void *ctx, const uint8_t *data, size_t len) {
   auto *d = static_cast<DaemonCtx *>(ctx);
-  if (len <= 32u) {
+  if (g_h50RxLogged < 5u) {
+    ++g_h50RxLogged;
     fprintf(stderr, "[VMHUD-BLE] H50 RX %zu bytes\n", len);
     fflush(stderr);
   }
@@ -342,6 +344,7 @@ void cbCphLogSub(void *ctx, uint16_t cccd) {
 
 void cbHciConnect(void *ctx, uint16_t handle) {
   auto *d = static_cast<DaemonCtx *>(ctx);
+  g_h50RxLogged = 0;
   fprintf(stderr, "[VMHUD-BLE] CONNECTED handle=0x%03x\n", handle);
   fflush(stderr);
   bledLogf(0, "CONNECTED handle=0x%03x", handle);

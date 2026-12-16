@@ -422,10 +422,10 @@ class HciLeTransport {
   }
 
  private:
-  static constexpr size_t kTxQueueCap = 64;
+  static constexpr size_t kTxQueueCap = 32;
 
   struct TxFrag {
-    uint8_t pkt[5 + 64]{};
+    uint8_t pkt[5 + 27]{};
     size_t  len = 0;
   };
 
