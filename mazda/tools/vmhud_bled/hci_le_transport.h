@@ -286,13 +286,10 @@ class HciLeTransport {
       return false;
     }
 
-    if (sendCmdSync(kHciLeReadBufSize, nullptr, 0, &status, rsp, &rspLen) &&
-        status == 0x00 && rspLen >= 3u) {
-      uint16_t pktLen = static_cast<uint16_t>(rsp[0]) | (static_cast<uint16_t>(rsp[1]) << 8);
-      uint8_t totalPkts = rsp[2];
-      if (pktLen >= 27u && pktLen <= 251u) leAclMtu_ = pktLen;
-      if (totalPkts >= 1u) maxLePkts_ = (totalPkts <= 8u) ? totalPkts : 8u;
-    }
+    // Keep strict BT 4.0 / tpmsbt LE ACL pacing: 27-byte payload, 1 fragment in-flight
+    // (waiting for EVT_NOCP before sending the next fragment).
+    leAclMtu_ = 27u;
+    maxLePkts_ = 1u;
 
     if (!sendCmdSync(kHciLeReadLocalFeatures, nullptr, 0, &status, rsp, &rspLen) ||
         status != 0x00) {
@@ -355,51 +352,12 @@ class HciLeTransport {
     return true;
   }
 
-  // Optional non-connectable FFF8 wakeup beacon while connected (BT 4.0 controllers
-  // may disallow advertising during an active ACL; if so, latch false cleanly).
-  bool startWakeupBeacon(uint32_t randSeed) {
-    if (!nonconnSupported_ || connHandle_ == 0xFFFFu) return false;
-    uint8_t status = 0xFF;
-
-    uint8_t rnd[6] = {
-        static_cast<uint8_t>((randSeed & 0xFEu) | 0x02u),
-        static_cast<uint8_t>((randSeed >> 8) & 0xFFu),
-        static_cast<uint8_t>((randSeed >> 16) & 0xFFu),
-        static_cast<uint8_t>((randSeed >> 24) & 0xFFu),
-        0x5Au,
-        0xD8u,
-    };
-    if (!sendCmdSync(kHciLeSetRandomAddr, rnd, sizeof(rnd), &status) || status != 0x00) {
-      nonconnSupported_ = false;
-      return false;
-    }
-
-    // 200..250 ms ADV_NONCONN_IND (0x03), own_addr_type=random(1).
-    static const uint8_t kWakeParams[15] = {
-        0x40, 0x01, 0x90, 0x01, 0x03, 0x01, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00
-    };
-    if (!sendCmdSync(kHciLeSetAdvParams, kWakeParams, sizeof(kWakeParams), &status) ||
-        status != 0x00) {
-      nonconnSupported_ = false;
-      return false;
-    }
-
-    static const uint8_t kWakeData[32] = {
-        0x07, 0x02, 0x01, 0x06, 0x03, 0x03, 0xF8, 0xFF
-    };
-    if (!sendCmdSync(kHciLeSetAdvData, kWakeData, sizeof(kWakeData), &status) || status != 0x00) {
-      nonconnSupported_ = false;
-      return false;
-    }
-
-    static const uint8_t kEn = 0x01;
-    if (!sendCmdSync(kHciLeSetAdvEnable, &kEn, 1, &status) || status != 0x00) {
-      nonconnSupported_ = false;
-      return false;
-    }
-    wakeBeaconActive_ = true;
-    return true;
+  // BT 4.0 (TI WL1283) shares a single advertising state machine with ACL;
+  // do not issue ADV_NONCONN_IND commands while connected. CarPlayHelper uses
+  // its background retrieveConnectedPeripherals fallback instead.
+  bool startWakeupBeacon(uint32_t /*randSeed*/) {
+    nonconnSupported_ = false;
+    return false;
   }
 
   void stopAdvertising() {
@@ -673,8 +631,8 @@ class HciLeTransport {
       // Number of Completed Packets
       const uint8_t numH = p[0];
       for (uint8_t i = 0; i < numH && (1u + i * 4u + 3u) < plen; ++i) {
-        uint16_t h = static_cast<uint16_t>(p[1 + i * 4u]) |
-                     (static_cast<uint16_t>(p[2 + i * 4u]) << 8);
+        uint16_t h = (static_cast<uint16_t>(p[1 + i * 4u]) |
+                      (static_cast<uint16_t>(p[2 + i * 4u]) << 8)) & 0x0FFFu;
         uint16_t done = static_cast<uint16_t>(p[3 + i * 4u]) |
                         (static_cast<uint16_t>(p[4 + i * 4u]) << 8);
         if (h == connHandle_) {

@@ -549,6 +549,11 @@ class VmhudEngine {
       hudInfoOkMs_ = nowMs;
       hudInfoOk_ = true;
     }
+    if (cb_.onLog) {
+      char lbuf[64];
+      snprintf(lbuf, sizeof(lbuf), "H50 TX cmd=0x%02X (%zu B)", cmd, n);
+      cb_.onLog(cb_.ctx, 0, lbuf);
+    }
     return true;
   }
 

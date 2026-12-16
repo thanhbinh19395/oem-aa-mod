@@ -309,11 +309,17 @@ void cbSendAtt(void *ctx, const uint8_t *pdu, size_t len) {
 
 void cbH50Write(void *ctx, const uint8_t *data, size_t len) {
   auto *d = static_cast<DaemonCtx *>(ctx);
+  if (len <= 32u) {
+    fprintf(stderr, "[VMHUD-BLE] H50 RX %zu bytes\n", len);
+    fflush(stderr);
+  }
   if (d && d->engine) d->engine->onH50Write(data, len, vmhud_ble::monotonicMs());
 }
 
 void cbH50Sub(void *ctx, uint16_t cccd) {
   auto *d = static_cast<DaemonCtx *>(ctx);
+  fprintf(stderr, "[VMHUD-BLE] H50 SUB cccd=0x%04x\n", cccd);
+  fflush(stderr);
   if (d && d->engine) d->engine->onH50SubChange(cccd, vmhud_ble::monotonicMs());
 }
 
@@ -324,6 +330,8 @@ void cbCphCtrl(void *ctx, const uint8_t *data, size_t len) {
 
 void cbCphSub(void *ctx, uint16_t cccd) {
   auto *d = static_cast<DaemonCtx *>(ctx);
+  fprintf(stderr, "[VMHUD-BLE] CPH SUB cccd=0x%04x\n", cccd);
+  fflush(stderr);
   if (d && d->engine) d->engine->onCphSubChange(cccd, vmhud_ble::monotonicMs());
 }
 
@@ -334,6 +342,8 @@ void cbCphLogSub(void *ctx, uint16_t cccd) {
 
 void cbHciConnect(void *ctx, uint16_t handle) {
   auto *d = static_cast<DaemonCtx *>(ctx);
+  fprintf(stderr, "[VMHUD-BLE] CONNECTED handle=0x%03x\n", handle);
+  fflush(stderr);
   bledLogf(0, "CONNECTED handle=0x%03x", handle);
   if (d && d->gatt) d->gatt->resetConnectionState();
   if (d && d->engine) d->engine->onBleConnect(vmhud_ble::monotonicMs());
@@ -341,6 +351,8 @@ void cbHciConnect(void *ctx, uint16_t handle) {
 
 void cbHciDisconnect(void *ctx, uint16_t handle, uint8_t reason) {
   auto *d = static_cast<DaemonCtx *>(ctx);
+  fprintf(stderr, "[VMHUD-BLE] DISCONNECTED handle=0x%03x reason=0x%02x\n", handle, reason);
+  fflush(stderr);
   bledLogf(0, "DISCONNECTED handle=0x%03x reason=0x%02x", handle, reason);
   if (d && d->gatt) d->gatt->resetConnectionState();
   if (d && d->engine) d->engine->onBleDisconnect(vmhud_ble::monotonicMs());
@@ -354,7 +366,13 @@ void cbHciDisconnect(void *ctx, uint16_t handle, uint8_t reason) {
 
 void cbHciAttPdu(void *ctx, const uint8_t *pdu, size_t len) {
   auto *d = static_cast<DaemonCtx *>(ctx);
-  if (d && d->gatt) d->gatt->handleAttPdu(pdu, len);
+  if (d && d->gatt) {
+    d->gatt->handleAttPdu(pdu, len);
+    if (len >= 3u && pdu[0] == vmhud_ble::kAttExchangeMtuReq) {
+      fprintf(stderr, "[VMHUD-BLE] ATT MTU=%u\n", d->gatt->mtu());
+      fflush(stderr);
+    }
+  }
 }
 
 }  // namespace
