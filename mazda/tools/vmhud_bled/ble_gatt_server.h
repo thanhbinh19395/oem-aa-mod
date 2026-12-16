@@ -149,8 +149,8 @@ class BleGattServer {
   uint16_t cphTelCccd() const { return cccdCphTel_; }
   uint16_t cphLogCccd() const { return cccdCphLog_; }
 
-  bool notifyH50(const uint8_t *data, size_t len) {
-    if ((cccdH50_ & 0x0001u) == 0) return false;
+  bool notifyH50(const uint8_t *data, size_t len, bool force = false) {
+    if (!force && (cccdH50_ & 0x0001u) == 0) return false;
     return sendNotification(kHdlH50NotifyVal, data, len);
   }
 

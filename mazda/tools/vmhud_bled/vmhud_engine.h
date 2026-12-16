@@ -540,9 +540,10 @@ class VmhudEngine {
     if (n == 0) return false;
 
     const size_t maxChunk = (gatt_.mtu() > 23u) ? static_cast<size_t>(gatt_.mtu() - 3u) : 20u;
+    const bool forceNotify = !subH50_ && h50RxSeen_;
     for (size_t off = 0; off < n; off += maxChunk) {
       const size_t chunk = (n - off < maxChunk) ? (n - off) : maxChunk;
-      if (!gatt_.notifyH50(frame + off, chunk)) return false;
+      if (!gatt_.notifyH50(frame + off, chunk, forceNotify)) return false;
     }
 
     if (cmd == vmhud::kH50CmdQueryObdVersion && !hudInfoOk_) {

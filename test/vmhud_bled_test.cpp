@@ -342,6 +342,41 @@ void testGattDiscoveryAndH50EndToEnd() {
     eng.tick(h.nowMs);
     assert(h.disconnectCount == 1);
   }
+  // 9. Cached-CCCD reconnect: VietMap writes 0xFB/0xFC/0x24 without rewriting 1234 CCCD.
+  //    After kH50WriteReplyGraceMs, replies must still be sent and vietmapActive() must become true.
+  {
+    MockHarness hc;
+    vmhud_ble::VmhudEngine engc(hc.gatt, "/tmp/nonexistent_bridge.log", "/tmp/nonexistent_bled.log");
+    wireHarness(hc, engc);
+    engc.onBleConnect(hc.nowMs);
+    const uint8_t mtuReq[3] = {vmhud_ble::kAttExchangeMtuReq, 247, 0};
+    hc.gatt.handleAttPdu(mtuReq, sizeof(mtuReq));
+    assert(hc.gatt.h50Cccd() == 0);
+
+    for (uint8_t cmd : {vmhud::kH50CmdQuerySerial, vmhud::kH50CmdQueryVersion, vmhud::kH50CmdQueryObdVersion}) {
+      uint8_t frame[32];
+      size_t flen = vmhud::h50BuildEncryptedFrame(cmd, nullptr, 0, 1700000100u, frame, sizeof(frame),
+                                                  vmhud_ble::aes128Cbc, false);
+      uint8_t wcmd[3 + 16];
+      wcmd[0] = vmhud_ble::kAttWriteCmd;
+      wcmd[1] = vmhud_ble::kHdlH50WriteVal;
+      wcmd[2] = 0x00;
+      memcpy(wcmd + 3, frame, flen);
+      hc.gatt.handleAttPdu(wcmd, sizeof(wcmd));
+    }
+    // Before 150ms grace elapses, no replies sent yet.
+    hc.nowMs += 50;
+    engc.tick(hc.nowMs);
+    assert(hc.h50Notifies.empty());
+
+    // After 150ms grace elapses, each tick flushes one queued reply even with cccdH50 == 0.
+    hc.nowMs += 150;
+    engc.tick(hc.nowMs);
+    engc.tick(hc.nowMs);
+    engc.tick(hc.nowMs);
+    assert(hc.h50Notifies.size() == 3u);
+    assert(engc.vietmapActive());
+  }
   printf("  [PASS] testGattDiscoveryAndH50EndToEnd\n");
 }
 
