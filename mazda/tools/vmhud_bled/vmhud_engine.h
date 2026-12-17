@@ -442,6 +442,11 @@ class VmhudEngine {
   void handleH50Frame(const vmhud::H50Frame &frame, uint64_t nowMs) {
     h50RxSeen_ = true;
     connSinceMs_ = nowMs;
+    if (cb_.onLog) {
+      char lbuf[64];
+      snprintf(lbuf, sizeof(lbuf), "H50 FRAME cmd=0x%02X plen=%zu", frame.command, frame.payloadSize);
+      cb_.onLog(cb_.ctx, 0, lbuf);
+    }
 
     if (frame.command == vmhud::kH50CmdQuerySerial ||
         frame.command == vmhud::kH50CmdQueryVersion ||

@@ -467,6 +467,7 @@ if [ "$MODE" = "ssh" ]; then
     echo "=== VMHUD-BLE ==="
     ls -la /data_persist/vmhud-ble /tmp/vmhud-ble 2>/dev/null
     echo "boot_strikes=$(cat /data_persist/vmhud-ble/boot_strikes 2>/dev/null)"
+    echo "bds_mount=$(grep BdsConfiguration /proc/mounts 2>/dev/null)"
     echo "shim.json: $(cat /tmp/vmhud-ble/shim.json 2>/dev/null)"
     echo "=== LIBS ==="; ls -la "${MOD_DIR}/" 2>/dev/null
     echo "=== CONF ==="; cat "${MOD_DIR}/libpatch-carplay.conf" 2>/dev/null; echo "---"; cat "${MOD_DIR}/libpatch.conf" 2>/dev/null

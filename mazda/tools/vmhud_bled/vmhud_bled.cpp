@@ -55,6 +55,8 @@ int g_logFd = -1;
 bool g_debugEnabled = false;
 uint8_t g_h50RxLogged = 0;
 uint8_t g_h50TxLogged = 0;
+uint8_t g_attRxLogged = 0;
+uint8_t g_attErrLogged = 0;
 
 void onSignal(int /*sig*/) { g_stop = 1; }
 
@@ -276,6 +278,8 @@ void cbSetDebugMode(void *, int enabled) {
 void cbDisconnectAcl(void *ctx) {
   auto *d = static_cast<DaemonCtx *>(ctx);
   if (d && d->hci && d->hci->isConnected()) {
+    fprintf(stderr, "[VMHUD-BLE] LOCAL DISCONNECT handle=0x%03x\n", d->hci->connHandle());
+    fflush(stderr);
     bledLogf(0, "disconnecting ACL handle=0x%03x", d->hci->connHandle());
     (void)d->hci->disconnect(0x13);
   }
@@ -301,7 +305,10 @@ void cbStopWakeBeacon(void *ctx) {
 }
 
 void cbLog(void *, int isError, const char *msg) {
-  if (!isError && msg && strncmp(msg, "H50 TX ", 7) == 0 && g_h50TxLogged < 5u) {
+  if (!isError && msg &&
+      (strncmp(msg, "H50 TX ", 7) == 0 || strncmp(msg, "H50 FRAME ", 10) == 0 ||
+       strncmp(msg, "L2CAP ", 6) == 0) &&
+      g_h50TxLogged < 16u) {
     ++g_h50TxLogged;
     fprintf(stderr, "[VMHUD-BLE] %s\n", msg);
     fflush(stderr);
@@ -311,7 +318,16 @@ void cbLog(void *, int isError, const char *msg) {
 
 void cbSendAtt(void *ctx, const uint8_t *pdu, size_t len) {
   auto *d = static_cast<DaemonCtx *>(ctx);
-  if (d && d->hci) (void)d->hci->queueAttPdu(pdu, len);
+  if (pdu && len >= 5u && pdu[0] == vmhud_ble::kAttErrorRsp && g_attErrLogged < 12u) {
+    ++g_attErrLogged;
+    const uint16_t hdl = static_cast<uint16_t>(pdu[2]) | (static_cast<uint16_t>(pdu[3]) << 8);
+    fprintf(stderr, "[VMHUD-BLE] ATT ERR req=0x%02x hdl=0x%04x code=0x%02x\n",
+            pdu[1], hdl, pdu[4]);
+    fflush(stderr);
+  }
+  if (d && d->hci && !d->hci->queueAttPdu(pdu, len)) {
+    bledLogf(1, "ATT TX queue full (op=0x%02x len=%zu)", (pdu && len > 0) ? pdu[0] : 0u, len);
+  }
 }
 
 void cbH50Write(void *ctx, const uint8_t *data, size_t len) {
@@ -352,6 +368,8 @@ void cbHciConnect(void *ctx, uint16_t handle) {
   auto *d = static_cast<DaemonCtx *>(ctx);
   g_h50RxLogged = 0;
   g_h50TxLogged = 0;
+  g_attRxLogged = 0;
+  g_attErrLogged = 0;
   fprintf(stderr, "[VMHUD-BLE] CONNECTED handle=0x%03x\n", handle);
   fflush(stderr);
   bledLogf(0, "CONNECTED handle=0x%03x", handle);
@@ -376,6 +394,14 @@ void cbHciDisconnect(void *ctx, uint16_t handle, uint8_t reason) {
 
 void cbHciAttPdu(void *ctx, const uint8_t *pdu, size_t len) {
   auto *d = static_cast<DaemonCtx *>(ctx);
+  if (pdu && len >= 1u && g_attRxLogged < 24u) {
+    ++g_attRxLogged;
+    const uint16_t arg1 = (len >= 3u)
+        ? (static_cast<uint16_t>(pdu[1]) | (static_cast<uint16_t>(pdu[2]) << 8))
+        : 0u;
+    fprintf(stderr, "[VMHUD-BLE] ATT RX op=0x%02x len=%zu arg=0x%04x\n", pdu[0], len, arg1);
+    fflush(stderr);
+  }
   if (d && d->gatt) {
     d->gatt->handleAttPdu(pdu, len);
     if (len >= 3u && pdu[0] == vmhud_ble::kAttExchangeMtuReq) {

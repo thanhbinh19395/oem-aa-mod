@@ -721,12 +721,14 @@ class HciLeTransport {
         // Reject unknown L2CAP LE signaling requests cleanly.
         const uint8_t code = l2capBuf_[0];
         const uint8_t ident = l2capBuf_[1];
+        logf(0, "L2CAP sig code=0x%02x id=0x%02x len=%zu", code, ident, readyLen);
         if (code != 0x01 && code != 0x13) {
           const uint8_t rej[6] = {0x01, ident, 0x02, 0x00, 0x00, 0x00};
           queueL2capPdu(kL2capCidSig, rej, sizeof(rej));
         }
       } else if (readyCid == kL2capCidSmp && readyLen >= 1u) {
         // Pairing Not Supported (0x05) so iOS falls back to unauthenticated GATT.
+        logf(0, "L2CAP smp op=0x%02x len=%zu", l2capBuf_[0], readyLen);
         if (l2capBuf_[0] == 0x01 || l2capBuf_[0] == 0x0B) {
           const uint8_t fail[2] = {0x05, 0x05};
           queueL2capPdu(kL2capCidSmp, fail, sizeof(fail));
