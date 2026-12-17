@@ -34,14 +34,26 @@ if [ -z "$MODE" ]
 then
   /jci/tools/jci-dialog --question \
     --title="oem-aa-mod - Main Menu" \
-    --text="What would you like to do?\n• Install Mod: Install or manage HUD mod\n• Enable SSH: Open Wi-Fi SSH root access" \
+    --text="What would you like to do?\n• Install Mod: Install or manage HUD mod\n• SSH / Get Log: Copy debug logs or open SSH" \
     --ok-label="Install Mod" \
-    --cancel-label="Enable SSH"
+    --cancel-label="SSH / Get Log"
   ACTION_CHOICE=$?
 
   if [ "$ACTION_CHOICE" -ne 0 ]
   then
-    MODE="ssh"
+    /jci/tools/jci-dialog --question \
+      --title="oem-aa-mod - Tools" \
+      --text="Choose a diagnostic tool:\n• Get Log: Copy BLE/HUD logs to USB (fast)\n• Enable SSH: Open Wi-Fi SSH root access + logs" \
+      --ok-label="Get Log" \
+      --cancel-label="Enable SSH"
+    TOOL_CHOICE=$?
+
+    if [ "$TOOL_CHOICE" -eq 0 ]
+    then
+      MODE="getlog"
+    else
+      MODE="ssh"
+    fi
   else
     /jci/tools/jci-dialog --question \
       --title="oem-aa-mod - Select mode" \
@@ -72,6 +84,10 @@ then
 fi
 
 case "$MODE" in
+  getlog)
+    MODE_LABEL="Get Log"
+    LOG_SUFFIX="-getlog"
+    ;;
   ssh)
     MODE_LABEL="Enable SSH"
     LOG_SUFFIX="-ssh"
@@ -89,7 +105,7 @@ case "$MODE" in
     LOG_SUFFIX="-carplay"
     ;;
   *)
-    echo "Usage: $0 [both|aa|carplay|ssh]" >&2
+    echo "Usage: $0 [both|aa|carplay|ssh|getlog]" >&2
     exit 2
     ;;
 esac
@@ -371,6 +387,52 @@ check_bds_uart_ok() {
     grep -Fq 'phyport="/dev/ttymxc3"' "$bds"
 }
 
+collect_diag_logs() {
+  DIAG_DIR="${MYDIR}/logs/diag"
+  mkdir -p "${DIAG_DIR}"
+  cp -f /tmp/carplay_bridge.log "${DIAG_DIR}/carplay_bridge.log" 2>/dev/null || true
+  cp -f /tmp/vmhud_bled_daemon.log "${DIAG_DIR}/vmhud_bled_daemon.log" 2>/dev/null || true
+  cp -f /tmp/vmhud_bled_daemon.prev.log "${DIAG_DIR}/vmhud_bled_daemon.prev.log" 2>/dev/null || true
+  cp -f /tmp/vmhud_bled.log "${DIAG_DIR}/vmhud_bled.log" 2>/dev/null || true
+  cp -f /tmp/vmhud-ble/boot.log "${DIAG_DIR}/vmhud_ble_boot.log" 2>/dev/null || true
+  cp -f /tmp/vmhud-ble/mux.log "${DIAG_DIR}/vmhud_ble_mux.log" 2>/dev/null || true
+  cp -f /tmp/vmhud-ble/shim.json "${DIAG_DIR}/vmhud_ble_shim.json" 2>/dev/null || true
+  {
+    echo "=== DATE ==="; date
+    echo "=== PS ==="; ps w | grep -E "jciCARPLAY|splim_seriald|vmhud_bled|tpmsbt|bds|jciAAPA|jcinavi|aap_service"
+    echo "=== VMHUD-BLE ==="
+    ls -la /data_persist/vmhud-ble /tmp/vmhud-ble 2>/dev/null
+    echo "boot_strikes=$(cat /data_persist/vmhud-ble/boot_strikes 2>/dev/null)"
+    echo "bds_mount=$(grep BdsConfiguration /proc/mounts 2>/dev/null)"
+    echo "shim.json: $(cat /tmp/vmhud-ble/shim.json 2>/dev/null)"
+    echo "=== LIBS ==="; ls -la "${MOD_DIR}/" 2>/dev/null
+    echo "=== CONF ==="; cat "${MOD_DIR}/libpatch-carplay.conf" 2>/dev/null; echo "---"; cat "${MOD_DIR}/libpatch.conf" 2>/dev/null
+    echo "=== /tmp STATE ==="
+    for f in /tmp/vmnav /tmp/splim /tmp/splim_over /tmp/vmnextsplim; do
+      echo "--- $f ---"
+      ls -la "$f" 2>/dev/null
+      cat "$f" 2>/dev/null; echo ""
+    done
+    echo "=== SYSLOG (libpatch) ==="
+    grep -i "libpatch" /var/log/messages /tmp/messages 2>/dev/null | tail -n 200
+  } > "${DIAG_DIR}/cmu_nav_debug.txt" 2>&1
+  sync
+}
+
+# --- Handle Get Log action directly (fast, no Wi-Fi/SSH changes) ---
+if [ "$MODE" = "getlog" ]; then
+  /jci/tools/jci-dialog --info --title="oem-aa-mod - Get Log" --text="Copying BLE & HUD logs to USB..." --no-cancel &
+  collect_diag_logs
+  killall -q jci-dialog 2>/dev/null
+  /jci/tools/jci-dialog --info \
+    --title="Logs Saved" \
+    --text="Diagnostic logs saved to USB:\nlogs/diag/\n\nYou can safely remove the USB drive." \
+    --no-cancel &
+  sleep 8
+  killall -q jci-dialog 2>/dev/null
+  exit 0
+fi
+
 # --- Handle SSH action directly without asking Install/Uninstall ---
 if [ "$MODE" = "ssh" ]; then
   exec > "${MYDIR}/logs/enable_ssh.log" 2>&1
@@ -452,36 +514,7 @@ if [ "$MODE" = "ssh" ]; then
     -o PermitEmptyPasswords=yes
 
   # 5. Snapshot runtime HUD/nav diagnostic logs to USB (logs/diag/)
-  DIAG_DIR="${MYDIR}/logs/diag"
-  mkdir -p "${DIAG_DIR}"
-  cp -f /tmp/carplay_bridge.log "${DIAG_DIR}/carplay_bridge.log" 2>/dev/null || true
-  cp -f /tmp/vmhud_bled_daemon.log "${DIAG_DIR}/vmhud_bled_daemon.log" 2>/dev/null || true
-  cp -f /tmp/vmhud_bled_daemon.prev.log "${DIAG_DIR}/vmhud_bled_daemon.prev.log" 2>/dev/null || true
-  cp -f /tmp/vmhud_bled.log "${DIAG_DIR}/vmhud_bled.log" 2>/dev/null || true
-  cp -f /tmp/vmhud-ble/boot.log "${DIAG_DIR}/vmhud_ble_boot.log" 2>/dev/null || true
-  cp -f /tmp/vmhud-ble/mux.log "${DIAG_DIR}/vmhud_ble_mux.log" 2>/dev/null || true
-  cp -f /tmp/vmhud-ble/shim.json "${DIAG_DIR}/vmhud_ble_shim.json" 2>/dev/null || true
-  {
-    echo "=== DATE ==="; date
-    echo "=== PS ==="; ps w | grep -E "jciCARPLAY|splim_seriald|vmhud_bled|tpmsbt|bds|jciAAPA|jcinavi|aap_service"
-    echo "=== VMHUD-BLE ==="
-    ls -la /data_persist/vmhud-ble /tmp/vmhud-ble 2>/dev/null
-    echo "boot_strikes=$(cat /data_persist/vmhud-ble/boot_strikes 2>/dev/null)"
-    echo "bds_mount=$(grep BdsConfiguration /proc/mounts 2>/dev/null)"
-    echo "shim.json: $(cat /tmp/vmhud-ble/shim.json 2>/dev/null)"
-    echo "=== LIBS ==="; ls -la "${MOD_DIR}/" 2>/dev/null
-    echo "=== CONF ==="; cat "${MOD_DIR}/libpatch-carplay.conf" 2>/dev/null; echo "---"; cat "${MOD_DIR}/libpatch.conf" 2>/dev/null
-    echo "=== /tmp STATE ==="
-    for f in /tmp/vmnav /tmp/splim /tmp/splim_over /tmp/vmnextsplim; do
-      echo "--- $f ---"
-      ls -la "$f" 2>/dev/null
-      cat "$f" 2>/dev/null; echo ""
-    done
-    echo "=== SYSLOG (libpatch) ==="
-    grep -i "libpatch" /var/log/messages /tmp/messages 2>/dev/null | tail -n 200
-  } > "${DIAG_DIR}/cmu_nav_debug.txt" 2>&1
-
-  sync
+  collect_diag_logs
   echo "=== oem-aa-mod Enable SSH complete ==="
 
   killall -q jci-dialog 2>/dev/null
