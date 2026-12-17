@@ -443,6 +443,72 @@ void testFffaFffbDebugAndLogTransfer() {
   }
   assert(received.size() == total);
 
+  // Pull srcArg=2 (CMU BLE / Serial) with daemon, shim.json, mux.log, boot.log
+  {
+    char daemonPath[] = "/tmp/vmhud_test_daemon_XXXXXX";
+    char shimPath[]   = "/tmp/vmhud_test_shim_XXXXXX";
+    char muxPath[]    = "/tmp/vmhud_test_mux_XXXXXX";
+    char bootPath[]   = "/tmp/vmhud_test_boot_XXXXXX";
+    int fds[4] = {mkstemp(daemonPath), mkstemp(shimPath), mkstemp(muxPath), mkstemp(bootPath)};
+    const char *msgs[4] = {"daemon log\n", "{\"le_ready\":1}\n", "mux ready\n", "READY\n"};
+    for (int i = 0; i < 4; ++i) {
+      assert(fds[i] >= 0);
+      assert(write(fds[i], msgs[i], strlen(msgs[i])) == static_cast<ssize_t>(strlen(msgs[i])));
+      close(fds[i]);
+    }
+
+    MockHarness h2;
+    vmhud_ble::VmhudEngine eng2(h2.gatt, bridgePath, bledPath,
+                                daemonPath, shimPath, muxPath, bootPath);
+    wireHarness(h2, eng2);
+    eng2.onBleConnect(h2.nowMs);
+    h2.gatt.handleAttPdu(subLog, sizeof(subLog));
+    const uint8_t pullBle[5] = {vmhud_ble::kAttWriteCmd, vmhud_ble::kHdlCphCtrlVal, 0x00, 0x02, 0x02};
+    h2.gatt.handleAttPdu(pullBle, sizeof(pullBle));
+    assert(h2.cphLogNotifies.size() >= 2u && h2.cphLogNotifies[0][0] == 0x10u);
+
+    uint32_t total2 = static_cast<uint32_t>(h2.cphLogNotifies[0][1]) |
+                      (static_cast<uint32_t>(h2.cphLogNotifies[0][2]) << 8) |
+                      (static_cast<uint32_t>(h2.cphLogNotifies[0][3]) << 16) |
+                      (static_cast<uint32_t>(h2.cphLogNotifies[0][4]) << 24);
+    std::vector<uint8_t> rx2;
+    bool gotEnd = false;
+    size_t i2 = 1;
+    while (i2 < h2.cphLogNotifies.size()) {
+      const auto &pkt = h2.cphLogNotifies[i2++];
+      if (pkt[0] == 0x11u) {
+        uint16_t seq = static_cast<uint16_t>(pkt[1]) | (static_cast<uint16_t>(pkt[2]) << 8);
+        rx2.insert(rx2.end(), pkt.begin() + 3, pkt.end());
+        const uint8_t ack[6] = {
+            vmhud_ble::kAttWriteCmd, vmhud_ble::kHdlCphCtrlVal, 0x00,
+            0x05, static_cast<uint8_t>(seq & 0xFFu), static_cast<uint8_t>((seq >> 8) & 0xFFu)
+        };
+        h2.gatt.handleAttPdu(ack, sizeof(ack));
+      } else if (pkt[0] == 0x12u) {
+        uint32_t rxCrc = static_cast<uint32_t>(pkt[1]) |
+                         (static_cast<uint32_t>(pkt[2]) << 8) |
+                         (static_cast<uint32_t>(pkt[3]) << 16) |
+                         (static_cast<uint32_t>(pkt[4]) << 24);
+        assert(rx2.size() == total2);
+        assert(rxCrc == crc32Full(rx2.data(), rx2.size()));
+        gotEnd = true;
+      }
+    }
+    assert(gotEnd);
+    std::string text2(rx2.begin(), rx2.end());
+    assert(text2.find("=== vmhud_bled_daemon.log ===") == 0);
+    assert(text2.find("daemon log\n") != std::string::npos);
+    assert(text2.find("bled line 2\n") != std::string::npos);
+    assert(text2.find("{\"le_ready\":1}\n") != std::string::npos);
+    assert(text2.find("mux ready\n") != std::string::npos);
+    assert(text2.find("READY\n") != std::string::npos);
+
+    unlink(daemonPath);
+    unlink(shimPath);
+    unlink(muxPath);
+    unlink(bootPath);
+  }
+
   unlink(bridgePath);
   unlink(bledPath);
   printf("  [PASS] testFffaFffbDebugAndLogTransfer\n");

@@ -43,6 +43,10 @@ constexpr const char *kDebugFlagPath   = "/tmp/vmhud_debug";
 constexpr const char *kDebugFlagTmp    = "/tmp/vmhud_debug.tmp";
 constexpr const char *kBridgeLogPath   = "/tmp/carplay_bridge.log";
 constexpr const char *kBledLogPath     = "/tmp/vmhud_bled.log";
+constexpr const char *kDaemonLogPath   = "/tmp/vmhud_bled_daemon.log";
+constexpr const char *kShimJsonPath    = "/tmp/vmhud-ble/shim.json";
+constexpr const char *kMuxLogPath      = "/tmp/vmhud-ble/mux.log";
+constexpr const char *kBootLogPath     = "/tmp/vmhud-ble/boot.log";
 constexpr size_t      kBledLogMax      = 32u * 1024u;
 constexpr const char *kLockPath        = "/tmp/vmhud_bled.lock";
 constexpr const char *kHudWakeSockName = "vmhud_hud";
@@ -429,7 +433,8 @@ int main(int argc, char **argv) {
 
   vmhud_ble::BleGattServer gatt("VIETMAP-HUD-H50");
   vmhud_ble::HciLeTransport hci;
-  vmhud_ble::VmhudEngine engine(gatt, kBridgeLogPath, kBledLogPath);
+  vmhud_ble::VmhudEngine engine(gatt, kBridgeLogPath, kBledLogPath,
+                                kDaemonLogPath, kShimJsonPath, kMuxLogPath, kBootLogPath);
 
   DaemonCtx dctx {&hci, &gatt, &engine};
 

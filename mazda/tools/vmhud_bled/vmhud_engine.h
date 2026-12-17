@@ -57,8 +57,18 @@ class VmhudEngine {
 
   VmhudEngine(BleGattServer &gatt,
               const char *bridgeLogPath = "/tmp/carplay_bridge.log",
-              const char *bledLogPath = "/tmp/vmhud_bled.log")
-      : gatt_(gatt), bridgeLogPath_(bridgeLogPath), bledLogPath_(bledLogPath) {
+              const char *bledLogPath = "/tmp/vmhud_bled.log",
+              const char *daemonLogPath = nullptr,
+              const char *shimJsonPath = nullptr,
+              const char *muxLogPath = nullptr,
+              const char *bootLogPath = nullptr)
+      : gatt_(gatt),
+        bridgeLogPath_(bridgeLogPath),
+        bledLogPath_(bledLogPath),
+        daemonLogPath_(daemonLogPath),
+        shimJsonPath_(shimJsonPath),
+        muxLogPath_(muxLogPath),
+        bootLogPath_(bootLogPath) {
     memset(lastEmitNavRoad_, 0, sizeof(lastEmitNavRoad_));
     memset(navRoad_, 0, sizeof(navRoad_));
     memset(lastCphWire_, 0, sizeof(lastCphWire_));
@@ -679,13 +689,15 @@ class VmhudEngine {
     }
   }
 
+  static constexpr int kMaxLogSlots = 6;
+
   struct LogTransfer {
     bool        active = false;
-    int         fds[2] = {-1, -1};
-    size_t      rem[2] = {0, 0};
-    const char *hdr[2] = {nullptr, nullptr};
-    size_t      hdrOff[2] = {0, 0};
-    size_t      hdrLen[2] = {0, 0};
+    int         fds[kMaxLogSlots] = {-1, -1, -1, -1, -1, -1};
+    size_t      rem[kMaxLogSlots] = {};
+    const char *hdr[kMaxLogSlots] = {};
+    size_t      hdrOff[kMaxLogSlots] = {};
+    size_t      hdrLen[kMaxLogSlots] = {};
     int         slotCount = 0;
     int         curSlot = 0;
     uint16_t    nextSeq = 0;
@@ -696,7 +708,7 @@ class VmhudEngine {
   };
 
   void logTxAbort() {
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kMaxLogSlots; ++i) {
       if (logTx_.fds[i] >= 0) {
         close(logTx_.fds[i]);
         logTx_.fds[i] = -1;
@@ -707,7 +719,7 @@ class VmhudEngine {
   }
 
   void logTxAddSlot(const char *path, const char *header) {
-    if (!path || logTx_.slotCount >= 2) return;
+    if (!path || logTx_.slotCount >= kMaxLogSlots) return;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return;
     struct stat st {};
@@ -716,6 +728,9 @@ class VmhudEngine {
       return;
     }
     int idx = logTx_.slotCount++;
+    if (idx == 0 && header && header[0] == '\n') {
+      ++header;
+    }
     logTx_.fds[idx] = fd;
     logTx_.rem[idx] = static_cast<size_t>(st.st_size);
     logTx_.hdr[idx] = header;
@@ -807,10 +822,22 @@ class VmhudEngine {
     if (srcArg == 1u) {
       logTxAddSlot(bridgeLogPath_, nullptr);
     } else if (srcArg == 2u) {
-      logTxAddSlot(bledLogPath_, nullptr);
+      if (!daemonLogPath_ && !shimJsonPath_ && !muxLogPath_ && !bootLogPath_) {
+        logTxAddSlot(bledLogPath_, nullptr);
+      } else {
+        logTxAddSlot(daemonLogPath_, "=== vmhud_bled_daemon.log ===\n");
+        logTxAddSlot(bledLogPath_, "\n=== vmhud_bled.log ===\n");
+        logTxAddSlot(shimJsonPath_, "\n=== vmhud-ble/shim.json ===\n");
+        logTxAddSlot(muxLogPath_, "\n=== vmhud-ble/mux.log ===\n");
+        logTxAddSlot(bootLogPath_, "\n=== vmhud-ble/boot.log ===\n");
+      }
     } else {
       logTxAddSlot(bridgeLogPath_, "=== carplay_bridge.log ===\n");
+      logTxAddSlot(daemonLogPath_, "\n=== vmhud_bled_daemon.log ===\n");
       logTxAddSlot(bledLogPath_, "\n=== vmhud_bled.log ===\n");
+      logTxAddSlot(shimJsonPath_, "\n=== vmhud-ble/shim.json ===\n");
+      logTxAddSlot(muxLogPath_, "\n=== vmhud-ble/mux.log ===\n");
+      logTxAddSlot(bootLogPath_, "\n=== vmhud-ble/boot.log ===\n");
     }
 
     size_t total = 0;
@@ -842,6 +869,10 @@ class VmhudEngine {
   EngineCallbacks cb_{};
   const char *bridgeLogPath_;
   const char *bledLogPath_;
+  const char *daemonLogPath_;
+  const char *shimJsonPath_;
+  const char *muxLogPath_;
+  const char *bootLogPath_;
 
   uint64_t currentTickMs_ = 0;
   bool connected_ = false;
