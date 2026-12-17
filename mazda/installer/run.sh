@@ -397,6 +397,8 @@ collect_diag_logs() {
   cp -f /tmp/vmhud-ble/boot.log "${DIAG_DIR}/vmhud_ble_boot.log" 2>/dev/null || true
   cp -f /tmp/vmhud-ble/mux.log "${DIAG_DIR}/vmhud_ble_mux.log" 2>/dev/null || true
   cp -f /tmp/vmhud-ble/shim.json "${DIAG_DIR}/vmhud_ble_shim.json" 2>/dev/null || true
+  dmesg 2>/dev/null | tail -n 150 > "${DIAG_DIR}/dmesg.log" 2>/dev/null || true
+  tail -n 400 /var/log/messages /tmp/messages 2>/dev/null > "${DIAG_DIR}/cmu_messages.log" 2>/dev/null || true
   {
     echo "=== DATE ==="; date
     echo "=== PS ==="; ps w | grep -E "jciCARPLAY|splim_seriald|vmhud_bled|tpmsbt|bds|jciAAPA|jcinavi|aap_service"
