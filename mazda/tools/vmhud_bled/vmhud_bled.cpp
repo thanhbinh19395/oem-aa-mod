@@ -54,6 +54,7 @@ int g_wakeFd = -1;
 int g_logFd = -1;
 bool g_debugEnabled = false;
 uint8_t g_h50RxLogged = 0;
+uint8_t g_h50TxLogged = 0;
 
 void onSignal(int /*sig*/) { g_stop = 1; }
 
@@ -300,6 +301,11 @@ void cbStopWakeBeacon(void *ctx) {
 }
 
 void cbLog(void *, int isError, const char *msg) {
+  if (!isError && msg && strncmp(msg, "H50 TX ", 7) == 0 && g_h50TxLogged < 5u) {
+    ++g_h50TxLogged;
+    fprintf(stderr, "[VMHUD-BLE] %s\n", msg);
+    fflush(stderr);
+  }
   bledLogf(isError, "%s", msg ? msg : "");
 }
 
@@ -345,6 +351,7 @@ void cbCphLogSub(void *ctx, uint16_t cccd) {
 void cbHciConnect(void *ctx, uint16_t handle) {
   auto *d = static_cast<DaemonCtx *>(ctx);
   g_h50RxLogged = 0;
+  g_h50TxLogged = 0;
   fprintf(stderr, "[VMHUD-BLE] CONNECTED handle=0x%03x\n", handle);
   fflush(stderr);
   bledLogf(0, "CONNECTED handle=0x%03x", handle);

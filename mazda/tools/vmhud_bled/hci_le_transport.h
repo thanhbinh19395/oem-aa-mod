@@ -327,7 +327,9 @@ class HciLeTransport {
     memset(advData, 0, sizeof(advData));
     size_t pos = 1u;
     advData[pos++] = 0x02; advData[pos++] = 0x01; advData[pos++] = 0x06;
-    advData[pos++] = 0x03; advData[pos++] = 0x03; advData[pos++] = 0xFF; advData[pos++] = 0xFF;
+    advData[pos++] = 0x05; advData[pos++] = 0x03;
+    advData[pos++] = 0xF0; advData[pos++] = 0xFF;
+    advData[pos++] = 0xFF; advData[pos++] = 0xFF;
     size_t nameLen = strlen(advName_);
     if (pos + 2u + nameLen > 32u) {
       nameLen = 32u - pos - 2u;

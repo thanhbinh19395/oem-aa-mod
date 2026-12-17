@@ -455,9 +455,19 @@ if [ "$MODE" = "ssh" ]; then
   DIAG_DIR="${MYDIR}/logs/diag"
   mkdir -p "${DIAG_DIR}"
   cp -f /tmp/carplay_bridge.log "${DIAG_DIR}/carplay_bridge.log" 2>/dev/null || true
+  cp -f /tmp/vmhud_bled_daemon.log "${DIAG_DIR}/vmhud_bled_daemon.log" 2>/dev/null || true
+  cp -f /tmp/vmhud_bled_daemon.prev.log "${DIAG_DIR}/vmhud_bled_daemon.prev.log" 2>/dev/null || true
+  cp -f /tmp/vmhud_bled.log "${DIAG_DIR}/vmhud_bled.log" 2>/dev/null || true
+  cp -f /tmp/vmhud-ble/boot.log "${DIAG_DIR}/vmhud_ble_boot.log" 2>/dev/null || true
+  cp -f /tmp/vmhud-ble/mux.log "${DIAG_DIR}/vmhud_ble_mux.log" 2>/dev/null || true
+  cp -f /tmp/vmhud-ble/shim.json "${DIAG_DIR}/vmhud_ble_shim.json" 2>/dev/null || true
   {
     echo "=== DATE ==="; date
-    echo "=== PS ==="; ps w | grep -E "jciCARPLAY|splim_seriald|jciAAPA|jcinavi|aap_service"
+    echo "=== PS ==="; ps w | grep -E "jciCARPLAY|splim_seriald|vmhud_bled|tpmsbt|bds|jciAAPA|jcinavi|aap_service"
+    echo "=== VMHUD-BLE ==="
+    ls -la /data_persist/vmhud-ble /tmp/vmhud-ble 2>/dev/null
+    echo "boot_strikes=$(cat /data_persist/vmhud-ble/boot_strikes 2>/dev/null)"
+    echo "shim.json: $(cat /tmp/vmhud-ble/shim.json 2>/dev/null)"
     echo "=== LIBS ==="; ls -la "${MOD_DIR}/" 2>/dev/null
     echo "=== CONF ==="; cat "${MOD_DIR}/libpatch-carplay.conf" 2>/dev/null; echo "---"; cat "${MOD_DIR}/libpatch.conf" 2>/dev/null
     echo "=== /tmp STATE ==="

@@ -592,12 +592,20 @@ class BleGattServer {
     sendPdu(rsp, 1u + sendLen);
   }
 
-  uint8_t applyWrite(uint16_t handle, const uint8_t *data, size_t len) {
+  uint8_t applyWrite(uint16_t handle, const uint8_t *data, size_t len, uint8_t rspOp = 0) {
+    auto sendOkRsp = [&]() {
+      if (rspOp != 0) {
+        uint8_t rsp = rspOp;
+        sendPdu(&rsp, 1u);
+      }
+    };
     if (handle == kHdlH50WriteVal) {
+      sendOkRsp();
       if (cb_.onH50Write) cb_.onH50Write(cb_.ctx, data, len);
       return 0;
     }
     if (handle == kHdlCphCtrlVal) {
+      sendOkRsp();
       if (cb_.onCphCtrlWrite) cb_.onCphCtrlWrite(cb_.ctx, data, len);
       return 0;
     }
@@ -607,14 +615,18 @@ class BleGattServer {
       const uint16_t val = le16(data);
       if (handle == kHdlGattScCccd) {
         cccdGattSc_ = val;
+        sendOkRsp();
       } else if (handle == kHdlH50NotifyCccd) {
         cccdH50_ = val;
+        sendOkRsp();
         if (cb_.onH50SubChange) cb_.onH50SubChange(cb_.ctx, val);
       } else if (handle == kHdlCphTelCccd) {
         cccdCphTel_ = val;
+        sendOkRsp();
         if (cb_.onCphSubChange) cb_.onCphSubChange(cb_.ctx, val);
       } else if (handle == kHdlCphLogCccd) {
         cccdCphLog_ = val;
+        sendOkRsp();
         if (cb_.onCphLogSubChange) cb_.onCphLogSubChange(cb_.ctx, val);
       }
       return 0;
@@ -634,14 +646,9 @@ class BleGattServer {
       if (withRsp) sendError(reqOp, handle, kAttErrInvalidHandle);
       return;
     }
-    const uint8_t err = applyWrite(handle, pdu + 3, len - 3u);
-    if (withRsp) {
-      if (err != 0) {
-        sendError(reqOp, handle, err);
-      } else {
-        uint8_t rsp = kAttWriteRsp;
-        sendPdu(&rsp, 1u);
-      }
+    const uint8_t err = applyWrite(handle, pdu + 3, len - 3u, withRsp ? kAttWriteRsp : 0u);
+    if (withRsp && err != 0) {
+      sendError(reqOp, handle, err);
     }
   }
 
