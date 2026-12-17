@@ -200,7 +200,7 @@ class HciLeTransport {
     if (tcgetattr(fd, &tio) == 0) {
       cfmakeraw(&tio);
       tio.c_cflag |= (CLOCAL | CREAD);
-      tio.c_cc[VMIN] = 0;
+      tio.c_cc[VMIN] = 1;
       tio.c_cc[VTIME] = 0;
       (void)tcsetattr(fd, TCSANOW, &tio);
     }
@@ -259,7 +259,9 @@ class HciLeTransport {
         if (n > 0) {
           feedRxBytes(buf, static_cast<size_t>(n));
         } else if (n == 0) {
-          return false;
+          // On Linux PTYs with non-blocking termios, n == 0 can indicate an
+          // empty buffer rather than hangup; POLLHUP/POLLERR/EIO handle real loss.
+          break;
         } else {
           if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
           return false;
