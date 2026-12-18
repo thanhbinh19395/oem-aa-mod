@@ -92,7 +92,7 @@ $(BUILD)/vietmap_ble_hud_test: vietmap_ble_hud_test.cpp | $(BUILD)
 
 # vmhud_bled_test is a HOST binary — exercises on-CMU AES-128-CBC, GATT server, HCI, and H50/CPH engine.
 $(BUILD)/vmhud_bled_test: vmhud_bled_test.cpp | $(BUILD)
-	$(HOST_CXX) $(HOST_CXXFLAGS) -I../mazda/tools/vmhud_bled -I../firmware/vmhud-esp32-s3/lib/vmhud $^ -o $@
+	$(HOST_CXX) $(HOST_CXXFLAGS) -I../mazda/tools/vmhud_bled -I../firmware/vmhud-esp32-s3/lib/vmhud $^ -o $@ -lz
 
 # Convenience: `make gsi_test` builds build/gsi_test.
 $(TOOLS): %: $(BUILD)/%

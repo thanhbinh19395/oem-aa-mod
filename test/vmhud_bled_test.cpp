@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <vector>
 #include <string>
+#include <zlib.h>
 
 #include "aes128.h"
 #include "ble_gatt_server.h"
@@ -564,6 +565,110 @@ void testHciAclReassembly() {
   printf("  [PASS] testHciAclReassembly\n");
 }
 
+std::string inflateRawZlib(const std::vector<uint8_t> &comp, size_t expectedRaw) {
+  z_stream zs{};
+  assert(inflateInit2(&zs, -MAX_WBITS) == Z_OK);
+  std::vector<uint8_t> out(expectedRaw + 64u);
+  zs.next_in = const_cast<Bytef *>(comp.data());
+  zs.avail_in = static_cast<uInt>(comp.size());
+  zs.next_out = out.data();
+  zs.avail_out = static_cast<uInt>(out.size());
+  int rc = inflate(&zs, Z_FINISH);
+  assert(rc == Z_STREAM_END);
+  assert(zs.total_out == expectedRaw);
+  inflateEnd(&zs);
+  return std::string(reinterpret_cast<const char *>(out.data()), zs.total_out);
+}
+
+void testDeflateRawAndCompressedLogTransfer() {
+  // 1. Empty input -> valid 2-byte empty raw DEFLATE stream
+  {
+    std::vector<uint8_t> comp;
+    assert(vmhud_ble::deflateRaw(nullptr, 0, comp));
+    assert(comp.size() == 2u && comp[0] == 0x03u && comp[1] == 0x00u);
+    assert(inflateRawZlib(comp, 0).empty());
+  }
+
+  // 2. Repetitive log sample (>40 KiB, spans >32 KiB LZ77 window)
+  std::string sample;
+  for (int i = 0; i < 600; ++i) {
+    char line[128];
+    snprintf(line, sizeof(line),
+             "[123.%03d] [libpatch-blmjcicarplay][CORE][V] hud_send: SetHUDDisplayMsgReq icon=3 dist=%d unit=1 splim=50 sync=1\n",
+             i % 1000, (6 - (i / 100)) * 1000);
+    sample += line;
+  }
+  {
+    std::vector<uint8_t> comp;
+    assert(vmhud_ble::deflateRaw(reinterpret_cast<const uint8_t *>(sample.data()), sample.size(), comp));
+    assert(comp.size() * 100u < sample.size() * 15u);
+    assert(inflateRawZlib(comp, sample.size()) == sample);
+  }
+
+  // 3. End-to-end 0x02 <src> 0x01 compressed log pull via VmhudEngine (0x14 + 0x11 + 0x12)
+  char bridgePath[] = "/tmp/vmhud_test_comp_bridge_XXXXXX";
+  int bfd = mkstemp(bridgePath);
+  assert(bfd >= 0);
+  assert(write(bfd, sample.data(), sample.size()) == static_cast<ssize_t>(sample.size()));
+  close(bfd);
+
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, bridgePath, "/tmp/nonexistent_bled.log");
+  wireHarness(h, eng);
+  eng.onBleConnect(h.nowMs);
+  const uint8_t mtuReq[3] = {vmhud_ble::kAttExchangeMtuReq, 247, 0};
+  h.gatt.handleAttPdu(mtuReq, sizeof(mtuReq));
+  const uint8_t subLog[5] = {vmhud_ble::kAttWriteCmd, vmhud_ble::kHdlCphLogCccd, 0x00, 0x01, 0x00};
+  h.gatt.handleAttPdu(subLog, sizeof(subLog));
+
+  // Pull bridge log with deflate flag = 0x01
+  const uint8_t pullComp[6] = {vmhud_ble::kAttWriteCmd, vmhud_ble::kHdlCphCtrlVal, 0x00, 0x02, 0x01, 0x01};
+  h.gatt.handleAttPdu(pullComp, sizeof(pullComp));
+  assert(h.cphLogNotifies.size() == 2u);
+  assert(h.cphLogNotifies[0].size() == 9u);
+  assert(h.cphLogNotifies[0][0] == 0x14u);
+
+  uint32_t compTotal = static_cast<uint32_t>(h.cphLogNotifies[0][1]) |
+                       (static_cast<uint32_t>(h.cphLogNotifies[0][2]) << 8) |
+                       (static_cast<uint32_t>(h.cphLogNotifies[0][3]) << 16) |
+                       (static_cast<uint32_t>(h.cphLogNotifies[0][4]) << 24);
+  uint32_t rawTotal = static_cast<uint32_t>(h.cphLogNotifies[0][5]) |
+                      (static_cast<uint32_t>(h.cphLogNotifies[0][6]) << 8) |
+                      (static_cast<uint32_t>(h.cphLogNotifies[0][7]) << 16) |
+                      (static_cast<uint32_t>(h.cphLogNotifies[0][8]) << 24);
+  assert(rawTotal == sample.size());
+  assert(compTotal < rawTotal);
+
+  std::vector<uint8_t> rxComp;
+  bool gotEnd = false;
+  size_t idx = 1;
+  while (idx < h.cphLogNotifies.size()) {
+    const auto &pkt = h.cphLogNotifies[idx++];
+    if (pkt[0] == 0x11u) {
+      uint16_t seq = static_cast<uint16_t>(pkt[1]) | (static_cast<uint16_t>(pkt[2]) << 8);
+      rxComp.insert(rxComp.end(), pkt.begin() + 3, pkt.end());
+      const uint8_t ack[6] = {
+          vmhud_ble::kAttWriteCmd, vmhud_ble::kHdlCphCtrlVal, 0x00,
+          0x05, static_cast<uint8_t>(seq & 0xFFu), static_cast<uint8_t>((seq >> 8) & 0xFFu)
+      };
+      h.gatt.handleAttPdu(ack, sizeof(ack));
+    } else if (pkt[0] == 0x12u) {
+      uint32_t rxCrc = static_cast<uint32_t>(pkt[1]) |
+                       (static_cast<uint32_t>(pkt[2]) << 8) |
+                       (static_cast<uint32_t>(pkt[3]) << 16) |
+                       (static_cast<uint32_t>(pkt[4]) << 24);
+      assert(rxComp.size() == compTotal);
+      assert(rxCrc == crc32Full(rxComp.data(), rxComp.size()));
+      gotEnd = true;
+    }
+  }
+  assert(gotEnd);
+  assert(inflateRawZlib(rxComp, rawTotal) == sample);
+
+  unlink(bridgePath);
+  printf("  [PASS] testDeflateRawAndCompressedLogTransfer\n");
+}
+
 }  // namespace
 
 int main() {
@@ -572,6 +677,7 @@ int main() {
   testGattDiscoveryAndH50EndToEnd();
   testFffaFffbDebugAndLogTransfer();
   testHciAclReassembly();
+  testDeflateRawAndCompressedLogTransfer();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

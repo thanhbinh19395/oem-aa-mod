@@ -492,6 +492,17 @@ inline void wake_sender()
     g_cv.notify_one();
 }
 
+struct HudLogState {
+    bool     valid = false;
+    uint32_t icon  = 0;
+    uint16_t dist  = 0;
+    uint8_t  unit  = 0;
+    uint16_t splim = 0;
+    uint8_t  sync  = 0;
+    char     road[sizeof(NaviSnapshot::road_name)] = {};
+};
+HudLogState g_last_logged_hud = {};
+
 // Helper: snap vs prev → which OEM HUD calls to make. sender_main owns the
 // prev/sync_bit state and threads them through. Returns false on a send
 // error so the caller can log; the periodic re-assert retries next tick.
@@ -631,20 +642,51 @@ bool send_one(const NaviSnapshot &cur,
     }
 
     if (distance_changed || splim_changed || force) {
-        LOGV("hud_send: SetHUDDisplayMsgReq icon=%u dist=%u unit=%u splim=%u sync=%u",
-             static_cast<unsigned>(disp.nextManeuverInfo),
-             static_cast<unsigned>(disp.distanceValue),
-             static_cast<unsigned>(disp.distanceUnit),
-             static_cast<unsigned>(disp.displaySpeedLimit),
-             static_cast<unsigned>(disp.text_ID3));
+        const bool log_changed =
+            !g_last_logged_hud.valid ||
+            g_last_logged_hud.icon  != disp.nextManeuverInfo ||
+            g_last_logged_hud.dist  != disp.distanceValue ||
+            g_last_logged_hud.unit  != disp.distanceUnit ||
+            g_last_logged_hud.splim != disp.displaySpeedLimit ||
+            g_last_logged_hud.sync  != disp.text_ID3 ||
+            std::strncmp(g_last_logged_hud.road, road_buf, sizeof(g_last_logged_hud.road)) != 0;
+
+        if (log_changed) {
+            LOGV("hud_send: SetHUDDisplayMsgReq icon=%u dist=%u unit=%u splim=%u sync=%u",
+                 static_cast<unsigned>(disp.nextManeuverInfo),
+                 static_cast<unsigned>(disp.distanceValue),
+                 static_cast<unsigned>(disp.distanceUnit),
+                 static_cast<unsigned>(disp.displaySpeedLimit),
+                 static_cast<unsigned>(disp.text_ID3));
+        }
         int rc = VBS_NAVI_SetHUDDisplayMsgReq(g_conn, &disp, nullptr, nullptr, nullptr);
-        if (rc != 0) { LOGE("hud_send: SetHUDDisplayMsgReq failed rc=%d", rc); return false; }
-    }
-    if (distance_changed || splim_changed || force) {   // [MIRROR NATIVE] Msg2 ALWAYS paired with Msg1, every push
-        LOGV("hud_send: SetHUD_Display_Msg2 road=\"%s\" sync=%u",
-             road_buf, static_cast<unsigned>(msg2.syncBit));
-        int rc = VBS_NAVI_TMC_SetHUD_Display_Msg2(g_conn, &msg2, nullptr, nullptr, nullptr);
-        if (rc != 0) { LOGE("hud_send: SetHUD_Display_Msg2 failed rc=%d", rc); return false; }
+        if (rc != 0) {
+            g_last_logged_hud.valid = false;
+            LOGE("hud_send: SetHUDDisplayMsgReq failed rc=%d", rc);
+            return false;
+        }
+
+        if (log_changed) {
+            LOGV("hud_send: SetHUD_Display_Msg2 road=\"%s\" sync=%u",
+                 road_buf, static_cast<unsigned>(msg2.syncBit));
+        }
+        rc = VBS_NAVI_TMC_SetHUD_Display_Msg2(g_conn, &msg2, nullptr, nullptr, nullptr);
+        if (rc != 0) {
+            g_last_logged_hud.valid = false;
+            LOGE("hud_send: SetHUD_Display_Msg2 failed rc=%d", rc);
+            return false;
+        }
+
+        if (log_changed) {
+            g_last_logged_hud.valid = true;
+            g_last_logged_hud.icon  = disp.nextManeuverInfo;
+            g_last_logged_hud.dist  = disp.distanceValue;
+            g_last_logged_hud.unit  = disp.distanceUnit;
+            g_last_logged_hud.splim = disp.displaySpeedLimit;
+            g_last_logged_hud.sync  = disp.text_ID3;
+            std::strncpy(g_last_logged_hud.road, road_buf, sizeof(g_last_logged_hud.road) - 1);
+            g_last_logged_hud.road[sizeof(g_last_logged_hud.road) - 1] = '\0';
+        }
     }
     return true;
 }
@@ -674,6 +716,7 @@ bool send_clear(uint8_t &sync_bit)
     rc = VBS_NAVI_TMC_SetHUD_Display_Msg2(g_conn, &msg2, nullptr, nullptr, nullptr);
     if (rc != 0) { LOGE("hud_send: clear Msg2 failed rc=%d", rc); return false; }
 
+    g_last_logged_hud.valid = false;
     LOGD("hud_send: HUD cleared (blank maneuver + street)");
     return true;
 }

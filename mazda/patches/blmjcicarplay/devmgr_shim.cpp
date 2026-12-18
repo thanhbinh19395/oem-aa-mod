@@ -377,7 +377,11 @@ void msg_tap(int msqid, const void *msgp, ssize_t n)
 
     if (__builtin_expect(libpatch_is_debug_enabled(), 0) &&
         (mt == 0x8059 || mt == 0x8058)) {
-        LOGD("[CP-NAV] msgrcv n=0x%lx mtype=0x%x", (long)n, (unsigned)mt);
+        static std::atomic<uint32_t> s_last_logged_mt{0};
+        if (mt == 0x8059 || s_last_logged_mt.exchange(mt, std::memory_order_relaxed) != mt) {
+            s_last_logged_mt.store(mt, std::memory_order_relaxed);
+            LOGD("[CP-NAV] msgrcv n=0x%lx mtype=0x%x", (long)n, (unsigned)mt);
+        }
     }
 }
 

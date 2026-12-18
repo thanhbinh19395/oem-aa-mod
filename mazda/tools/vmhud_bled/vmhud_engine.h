@@ -11,10 +11,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <vector>
+
 #include "aes128.h"
 #include "ble_gatt_server.h"
 #include "cph_telemetry.h"
 #include "h50_codec.h"
+#include "mini_deflate.h"
 
 namespace vmhud_ble {
 
@@ -102,6 +105,7 @@ class VmhudEngine {
     vmUnsubWatchdogMs_ = 0;
     h50ReplyQueue_.reset();
     rxH50_.reset();
+    resetH50LogState();
     logTxAbort();
   }
 
@@ -172,7 +176,8 @@ class VmhudEngine {
       cphForceNotify_ = true;
       tick(nowMs);
     } else if (op == 0x02u && len >= 2u) {
-      startLogTransfer(data[1], nowMs);
+      const bool wantDeflate = (len >= 3u) && ((data[2] & 0x01u) != 0);
+      startLogTransfer(data[1], nowMs, wantDeflate);
     } else if (op == 0x04u) {
       logTxAbort();
     } else if (op == 0x05u && len >= 3u) {
@@ -452,15 +457,11 @@ class VmhudEngine {
   void handleH50Frame(const vmhud::H50Frame &frame, uint64_t nowMs) {
     h50RxSeen_ = true;
     connSinceMs_ = nowMs;
-    if (cb_.onLog) {
-      char lbuf[64];
-      snprintf(lbuf, sizeof(lbuf), "H50 FRAME cmd=0x%02X plen=%zu", frame.command, frame.payloadSize);
-      cb_.onLog(cb_.ctx, 0, lbuf);
-    }
 
     if (frame.command == vmhud::kH50CmdQuerySerial ||
         frame.command == vmhud::kH50CmdQueryVersion ||
         frame.command == vmhud::kH50CmdQueryObdVersion) {
+      logRawH50Frame(frame);
       (void)h50ReplyQueue_.push(frame.command, frame.timestamp, static_cast<uint32_t>(nowMs));
       return;
     }
@@ -479,6 +480,20 @@ class VmhudEngine {
         uint8_t sticky = vmhud::h50StickyAlertToSignCode(st.stickyAlert1);
         if (sticky == vmhud::kSignNone) sticky = vmhud::h50StickyAlertToSignCode(st.stickyAlert2);
         h50StickySignCode_ = sticky;
+        if (!h50Log_.splimInit ||
+            h50Log_.postedLimit != postedLimit_ ||
+            h50Log_.stickySign != h50StickySignCode_) {
+          h50Log_.splimInit = true;
+          h50Log_.postedLimit = postedLimit_;
+          h50Log_.stickySign = h50StickySignCode_;
+          if (cb_.onLog) {
+            char lbuf[64];
+            snprintf(lbuf, sizeof(lbuf), "H50 SPLIM lim=%u sticky=%u",
+                     static_cast<unsigned>(postedLimit_),
+                     static_cast<unsigned>(h50StickySignCode_));
+            cb_.onLog(cb_.ctx, 0, lbuf);
+          }
+        }
       }
       return;
     }
@@ -502,6 +517,26 @@ class VmhudEngine {
           upcomingSignCode_ = vmhud::kSignNone;
           upcomingSignDist_ = 0;
         }
+        if (!h50Log_.upInit ||
+            h50Log_.nextLimit != nextLimit_ ||
+            h50Log_.nextDist != nextDist_ ||
+            h50Log_.upSign != upcomingSignCode_ ||
+            h50Log_.upDist != upcomingSignDist_) {
+          h50Log_.upInit = true;
+          h50Log_.nextLimit = nextLimit_;
+          h50Log_.nextDist = nextDist_;
+          h50Log_.upSign = upcomingSignCode_;
+          h50Log_.upDist = upcomingSignDist_;
+          if (cb_.onLog) {
+            char lbuf[80];
+            snprintf(lbuf, sizeof(lbuf), "H50 UP lim=%u@%um sign=%u@%um",
+                     static_cast<unsigned>(nextLimit_),
+                     static_cast<unsigned>(nextDist_),
+                     static_cast<unsigned>(upcomingSignCode_),
+                     static_cast<unsigned>(upcomingSignDist_));
+            cb_.onLog(cb_.ctx, 0, lbuf);
+          }
+        }
       }
       return;
     }
@@ -521,6 +556,26 @@ class VmhudEngine {
           sanitizeRoadUtf8(dir.roadName, dir.roadNameLen, pendingNavRoad_, sizeof(pendingNavRoad_));
         }
         navDirty_ = true;
+        if (!h50Log_.navInit ||
+            h50Log_.navActive != pendingNavActive_ ||
+            h50Log_.navIcon != pendingNavIcon_ ||
+            h50Log_.navDist != pendingNavDist_ ||
+            strcmp(h50Log_.navRoad, pendingNavRoad_) != 0) {
+          h50Log_.navInit = true;
+          h50Log_.navActive = pendingNavActive_;
+          h50Log_.navIcon = pendingNavIcon_;
+          h50Log_.navDist = pendingNavDist_;
+          snprintf(h50Log_.navRoad, sizeof(h50Log_.navRoad), "%s", pendingNavRoad_);
+          if (cb_.onLog) {
+            char lbuf[256];
+            snprintf(lbuf, sizeof(lbuf), "H50 NAV active=%d icon=%u dist=%u road=\"%s\"",
+                     pendingNavActive_ ? 1 : 0,
+                     static_cast<unsigned>(pendingNavIcon_),
+                     static_cast<unsigned>(pendingNavDist_),
+                     pendingNavRoad_);
+            cb_.onLog(cb_.ctx, 0, lbuf);
+          }
+        }
       }
       return;
     }
@@ -533,6 +588,23 @@ class VmhudEngine {
       }
       return;
     }
+
+    logRawH50Frame(frame);
+  }
+
+  void logRawH50Frame(const vmhud::H50Frame &frame) {
+    if (cb_.onLog) {
+      char lbuf[64];
+      snprintf(lbuf, sizeof(lbuf), "H50 FRAME cmd=0x%02X plen=%zu", frame.command, frame.payloadSize);
+      cb_.onLog(cb_.ctx, 0, lbuf);
+    }
+  }
+
+  void resetH50LogState() {
+    h50Log_.splimInit = false;
+    h50Log_.upInit = false;
+    h50Log_.navInit = false;
+    h50Log_.navRoad[0] = '\0';
   }
 
   bool sendH50Reply(uint8_t cmd, uint32_t timestamp, uint64_t nowMs) {
@@ -598,6 +670,7 @@ class VmhudEngine {
     navDirty_ = false;
     navOffReq_ = true;
     cphForceNotify_ = true;
+    resetH50LogState();
 
     clearAllEphemeralOutputs();
   }
@@ -692,19 +765,22 @@ class VmhudEngine {
   static constexpr int kMaxLogSlots = 6;
 
   struct LogTransfer {
-    bool        active = false;
-    int         fds[kMaxLogSlots] = {-1, -1, -1, -1, -1, -1};
-    size_t      rem[kMaxLogSlots] = {};
-    const char *hdr[kMaxLogSlots] = {};
-    size_t      hdrOff[kMaxLogSlots] = {};
-    size_t      hdrLen[kMaxLogSlots] = {};
-    int         slotCount = 0;
-    int         curSlot = 0;
-    uint16_t    nextSeq = 0;
-    uint16_t    expectedAck = 0;
-    bool        waitingAck = false;
-    uint64_t    lastTxMs = 0;
-    uint32_t    crc = 0;
+    bool                 active = false;
+    bool                 compressed = false;
+    std::vector<uint8_t> compBuf{};
+    size_t               compOff = 0;
+    int                  fds[kMaxLogSlots] = {-1, -1, -1, -1, -1, -1};
+    size_t               rem[kMaxLogSlots] = {};
+    const char          *hdr[kMaxLogSlots] = {};
+    size_t               hdrOff[kMaxLogSlots] = {};
+    size_t               hdrLen[kMaxLogSlots] = {};
+    int                  slotCount = 0;
+    int                  curSlot = 0;
+    uint16_t             nextSeq = 0;
+    uint16_t             expectedAck = 0;
+    bool                 waitingAck = false;
+    uint64_t             lastTxMs = 0;
+    uint32_t             crc = 0;
   };
 
   void logTxAbort() {
@@ -714,6 +790,9 @@ class VmhudEngine {
         logTx_.fds[i] = -1;
       }
     }
+    std::vector<uint8_t>().swap(logTx_.compBuf);
+    logTx_.compOff = 0;
+    logTx_.compressed = false;
     logTx_.active = false;
     logTx_.waitingAck = false;
   }
@@ -739,6 +818,18 @@ class VmhudEngine {
   }
 
   size_t logTxReadBytes(uint8_t *dst, size_t cap) {
+    if (!logTx_.compBuf.empty()) {
+      const size_t avail = (logTx_.compOff < logTx_.compBuf.size())
+                               ? (logTx_.compBuf.size() - logTx_.compOff)
+                               : 0u;
+      const size_t take = (avail < cap) ? avail : cap;
+      if (take > 0) {
+        memcpy(dst, logTx_.compBuf.data() + logTx_.compOff, take);
+        logTx_.compOff += take;
+      }
+      return take;
+    }
+
     size_t got = 0;
     while (got < cap && logTx_.curSlot < logTx_.slotCount) {
       int s = logTx_.curSlot;
@@ -808,7 +899,7 @@ class VmhudEngine {
     logTx_.lastTxMs = nowMs;
   }
 
-  void startLogTransfer(uint8_t srcArg, uint64_t nowMs) {
+  void startLogTransfer(uint8_t srcArg, uint64_t nowMs, bool wantDeflate = false) {
     logTxAbort();
     if (!subCphLog_) return;
 
@@ -848,6 +939,56 @@ class VmhudEngine {
       logTxAbort();
       notifyCphLogError(2u);
       return;
+    }
+
+    if (wantDeflate) {
+      std::vector<uint8_t> rawBuf(total);
+      const size_t got = logTxReadBytes(rawBuf.data(), total);
+      rawBuf.resize(got);
+      for (int i = 0; i < kMaxLogSlots; ++i) {
+        if (logTx_.fds[i] >= 0) {
+          close(logTx_.fds[i]);
+          logTx_.fds[i] = -1;
+        }
+      }
+      if (rawBuf.empty()) {
+        logTxAbort();
+        notifyCphLogError(2u);
+        return;
+      }
+
+      if (deflateRaw(rawBuf.data(), rawBuf.size(), logTx_.compBuf) &&
+          !logTx_.compBuf.empty() &&
+          logTx_.compBuf.size() < rawBuf.size()) {
+        logTx_.compressed = true;
+        logTx_.compOff = 0;
+        logTx_.active = true;
+        const size_t compTotal = logTx_.compBuf.size();
+        const size_t rawTotal = rawBuf.size();
+        const uint8_t beginPkt[9] = {
+            0x14u,
+            static_cast<uint8_t>(compTotal & 0xFFu),
+            static_cast<uint8_t>((compTotal >> 8) & 0xFFu),
+            static_cast<uint8_t>((compTotal >> 16) & 0xFFu),
+            static_cast<uint8_t>((compTotal >> 24) & 0xFFu),
+            static_cast<uint8_t>(rawTotal & 0xFFu),
+            static_cast<uint8_t>((rawTotal >> 8) & 0xFFu),
+            static_cast<uint8_t>((rawTotal >> 16) & 0xFFu),
+            static_cast<uint8_t>((rawTotal >> 24) & 0xFFu),
+        };
+        if (!gatt_.notifyCphLog(beginPkt, sizeof(beginPkt))) {
+          logTxAbort();
+          return;
+        }
+        sendNextLogChunk(nowMs);
+        return;
+      }
+
+      // Compression didn't shrink the payload; send raw bytes using legacy 0x10.
+      logTx_.compBuf.swap(rawBuf);
+      logTx_.compressed = false;
+      logTx_.compOff = 0;
+      total = logTx_.compBuf.size();
     }
 
     logTx_.active = true;
@@ -943,6 +1084,22 @@ class VmhudEngine {
   uint8_t lastCphWire_[vmhud::kCphMaxFrameBytes]{};
   size_t lastCphWireLen_ = 0;
   bool cphWireInit_ = false;
+
+  struct H50LogState {
+    bool     splimInit = false;
+    uint8_t  postedLimit = 0;
+    uint8_t  stickySign = 0;
+    bool     upInit = false;
+    uint8_t  nextLimit = 0;
+    uint16_t nextDist = 0;
+    uint8_t  upSign = 0;
+    uint16_t upDist = 0;
+    bool     navInit = false;
+    bool     navActive = false;
+    uint8_t  navIcon = 0;
+    uint32_t navDist = 0;
+    char     navRoad[kMaxRoadBytes + 1]{};
+  } h50Log_{};
 
   LogTransfer logTx_{};
 };

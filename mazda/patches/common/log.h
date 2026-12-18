@@ -24,7 +24,12 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <ctime>
 #include <stdint.h>
+#ifdef __linux__
+#  include <sys/syscall.h>
+#  include <unistd.h>
+#endif
 
 // Library name woven into every line. A patch's local log.h defines
 // this before including; fall back to a neutral label otherwise.
@@ -92,7 +97,22 @@ inline __attribute__((cold, noinline, format(printf, 3, 4)))
 void libpatch_log_emit_cold(std::FILE *lf, const char *prefix, const char *fmt, ...)
 {
     if (!lf) lf = stderr;
+    struct timespec ts = {0, 0};
+#ifdef __linux__
+    if (::syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) != 0) {
+        ts.tv_sec = std::time(nullptr);
+        ts.tv_nsec = 0;
+    }
+#else
+    if (::clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        ts.tv_sec = std::time(nullptr);
+        ts.tv_nsec = 0;
+    }
+#endif
     flockfile(lf);
+    std::fprintf(lf, "[%ld.%03ld] ",
+                 static_cast<long>(ts.tv_sec),
+                 static_cast<long>(ts.tv_nsec / 1000000L));
     std::fputs(prefix, lf);
     va_list ap;
     va_start(ap, fmt);

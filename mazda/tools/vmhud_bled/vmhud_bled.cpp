@@ -60,17 +60,23 @@ bool g_debugEnabled = false;
 
 void onSignal(int /*sig*/) { g_stop = 1; }
 
-long monotonicSec() {
+struct timespec monotonicTimespec() {
   struct timespec ts {};
 #ifdef __linux__
   if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) == 0) {
-    return static_cast<long>(ts.tv_sec);
+    return ts;
   }
 #endif
   if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
-    return static_cast<long>(ts.tv_sec);
+    return ts;
   }
-  return static_cast<long>(time(nullptr));
+  ts.tv_sec = time(nullptr);
+  ts.tv_nsec = 0;
+  return ts;
+}
+
+long monotonicSec() {
+  return static_cast<long>(monotonicTimespec().tv_sec);
 }
 
 void closeBledLog() {
@@ -103,6 +109,17 @@ void bledLogf(int isError, const char *fmt, ...) {
     struct stat st {};
     if (fstat(g_logFd, &st) == 0 && static_cast<size_t>(st.st_size) >= kBledLogMax) {
       (void)!ftruncate(g_logFd, 0);
+    }
+    const struct timespec ts = monotonicTimespec();
+    char tbuf[32];
+    const int tlen = snprintf(tbuf, sizeof(tbuf), "[%ld.%03ld] ",
+                              static_cast<long>(ts.tv_sec),
+                              static_cast<long>(ts.tv_nsec / 1000000L));
+    if (tlen > 0) {
+      const size_t tw = (static_cast<size_t>(tlen) < sizeof(tbuf))
+                            ? static_cast<size_t>(tlen)
+                            : (sizeof(tbuf) - 1u);
+      (void)!write(g_logFd, tbuf, tw);
     }
     static const char kTag[] = "[VMHUD-BLE] ";
     (void)!write(g_logFd, kTag, sizeof(kTag) - 1u);

@@ -396,6 +396,20 @@ uint32_t    g_prev_idx  = 0xffffffff;
 uint32_t    g_last_head       = 0;
 bool        g_last_head_valid = false;
 
+struct NavPickLogState {
+    bool     valid  = false;
+    int      sel    = -1;
+    int      cnt    = -1;
+    uint32_t idx    = 0;
+    uint32_t mtype  = 0;
+    uint32_t vi     = 0;
+    uint32_t ev     = 0;
+    uint32_t side   = 0;
+    int32_t  ang    = 0;
+    int32_t  num    = 0;
+    char     road[256] = {};
+} g_last_pick_log;
+
 // Map the standard CPManeuverType + junction fields to a HUD turn_event/side/angle.
 Maneuver classify(uint32_t mtype, uint32_t junctionType,
                   int32_t junctionAngle, uint32_t driveSide)
@@ -583,9 +597,34 @@ void emit_selection(int sel)
     strncpy(g_disp_road, road, sizeof(g_disp_road) - 1);
     g_disp_road[sizeof(g_disp_road) - 1] = '\0';
 
-    LOGD("nav PICK sel=%d/%d idx=%u type=%u vi=%u ev=%u side=%u ang=%d num=%d road=\"%s\"",
-         sel, g_buf_count, im.idx, im.mtype, im.validInfo,
-         g_disp_event, g_disp_side, g_disp_angle, g_disp_number, g_disp_road);
+    if (!g_last_pick_log.valid ||
+        g_last_pick_log.sel   != sel ||
+        g_last_pick_log.cnt   != g_buf_count ||
+        g_last_pick_log.idx   != im.idx ||
+        g_last_pick_log.mtype != im.mtype ||
+        g_last_pick_log.vi    != im.validInfo ||
+        g_last_pick_log.ev    != g_disp_event ||
+        g_last_pick_log.side  != g_disp_side ||
+        g_last_pick_log.ang   != g_disp_angle ||
+        g_last_pick_log.num   != g_disp_number ||
+        strcmp(g_last_pick_log.road, g_disp_road) != 0) {
+        g_last_pick_log.valid = true;
+        g_last_pick_log.sel   = sel;
+        g_last_pick_log.cnt   = g_buf_count;
+        g_last_pick_log.idx   = im.idx;
+        g_last_pick_log.mtype = im.mtype;
+        g_last_pick_log.vi    = im.validInfo;
+        g_last_pick_log.ev    = g_disp_event;
+        g_last_pick_log.side  = g_disp_side;
+        g_last_pick_log.ang   = g_disp_angle;
+        g_last_pick_log.num   = g_disp_number;
+        strncpy(g_last_pick_log.road, g_disp_road, sizeof(g_last_pick_log.road) - 1);
+        g_last_pick_log.road[sizeof(g_last_pick_log.road) - 1] = '\0';
+
+        LOGD("nav PICK sel=%d/%d idx=%u type=%u vi=%u ev=%u side=%u ang=%d num=%d road=\"%s\"",
+             sel, g_buf_count, im.idx, im.mtype, im.validInfo,
+             g_disp_event, g_disp_side, g_disp_angle, g_disp_number, g_disp_road);
+    }
 
     // Emit on change; the 2Hz keep-alive in hud_send persists it between bursts.
     if (g_disp_event != g_emit_event || g_disp_side != g_emit_side ||
@@ -635,6 +674,7 @@ extern "C" void nav_on_devmgr_msg(const void *msgp, long n)
         g_emit_angle = 0x7fffffff; g_emit_number = 0x7fffffff;
         g_emit_road[0] = '\0';
         g_curr_road[0] = '\0';
+        g_last_pick_log.valid = false;
     }
 
     if (mt == kMtManeuver) {
