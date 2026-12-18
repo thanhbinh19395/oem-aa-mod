@@ -64,6 +64,73 @@ strip_carplay_ldpath() {
   rm -f /tmp/oaam.clean
 }
 
+unoptimize_sm_conf() {
+  conf="$1"
+  [ -f "$conf" ] || return 0
+  awk '
+    BEGIN {
+        split("jcitv jcidvd jciCD jciDAB jciSXMS jciXMMGR jcitraffic blm_ira_pandora irs_server blm_ira_stitcher irsstitcher_server blm_ira_aha offboard_service kapture jciITTS jciITT jciVUI jciVdtcon jciblmVdt jciDriverid jciIdm aap_service jciAAPA", all_svcs, " ")
+        for (i in all_svcs) en[all_svcs[i]] = 1
+        in_cmt = 0; owner = ""; seen_cd = 0; seen_sxms = 0
+    }
+    function spaces(n,   s) { s = ""; while (n-- > 0) s = s " "; return s }
+    function mask(s,   out, p) {
+        out = ""
+        while (s != "") {
+            if (in_cmt) {
+                p = index(s, "-->")
+                if (!p) { out = out spaces(length(s)); s = "" }
+                else { out = out spaces(p + 2); s = substr(s, p + 3); in_cmt = 0 }
+            } else {
+                p = index(s, "<!--")
+                if (!p) { out = out s; s = "" }
+                else { out = out substr(s, 1, p - 1) spaces(4); s = substr(s, p + 4); in_cmt = 1 }
+            }
+        }
+        return out
+    }
+    {
+        line = $0; m = mask(line)
+        if (match(m, /<service[ \t]+[^>]*>/)) {
+            tag = substr(line, RSTART, RLENGTH)
+            if (match(tag, /[ \t]name="[^"]*"/)) {
+                name = substr(tag, RSTART + 7, RLENGTH - 8)
+                if (substr(tag, length(tag) - 1, 1) != "/") {
+                    owner = name
+                    if (owner == "jciMMUI") seen_cd = 0
+                    if (owner == "jciXMDATA" || owner == "jcixmad") seen_sxms = 0
+                }
+                if ((name in en) && match(line, /[ \t]autorun="no"/)) {
+                    sub(/autorun="no"/, "autorun=\"yes\"", line)
+                }
+            }
+        }
+        if ((owner == "stage_wifi" || owner == "stage_vr" || owner == "stage_gap2") &&
+            m ~ /<dependency[ \t]+type="service"[ \t]+value="stage_ir"[ \t]*\/>/) {
+            sub(/value="stage_ir"/, "value=\"blm_ira_aha\"", line)
+        }
+        if (owner == "jciMMUI" && m ~ /<dependency[ \t]+type="service"[ \t]+value="jciCD"[ \t]*\/>/) {
+            seen_cd = 1
+        }
+        if ((owner == "jciXMDATA" || owner == "jcixmad") && m ~ /<dependency[ \t]+type="service"[ \t]+value="jciSXMS"[ \t]*\/>/) {
+            seen_sxms = 1
+        }
+        if (m ~ /<\/service[ \t]*>/) {
+            if (owner == "jciMMUI" && !seen_cd) {
+                print "            <dependency type=\"service\" value=\"jciCD\"/>"
+            }
+            if ((owner == "jciXMDATA" || owner == "jcixmad") && !seen_sxms) {
+                print "\t\t\t<dependency type=\"service\" value=\"jciSXMS\"/>"
+            }
+            owner = ""
+        }
+        print line
+    }
+  ' "$conf" > /tmp/oaam.smunopt && safe_replace /tmp/oaam.smunopt "$conf" &&
+    echo "  restored optimized CMU services in ${conf}"
+  rm -f /tmp/oaam.smunopt
+}
+
 unpatch_conf() {
   conf="$1"
   [ -f "$conf" ] || return 0
@@ -106,6 +173,7 @@ unpatch_conf() {
       rm -f /tmp/oaam.ble.clean
       echo "  removed vmhud_ble_* entries from ${conf}"
     fi
+    unoptimize_sm_conf "$conf"
   fi
 
   # Restore OEM watchdog reset behavior
@@ -138,6 +206,23 @@ if [ -f "$MASTER" ]; then
   if ! restore_orig "$MASTER"; then
     sed -i 's#<name>NaviSupported</name><value>TRUE</value>#<name>NaviSupported</name><value>FALSE</value>#' "$MASTER" 2>/dev/null
     echo "  reverted NaviSupported=FALSE in ${MASTER}"
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# 3b. Restore CMU boot Disclaimer timeout (/jci/gui/apps/system/js/systemApp.js)
+# ---------------------------------------------------------------------------
+echo "--- Restoring systemApp.js Disclaimer timeout ---"
+SYSAPP="/jci/gui/apps/system/js/systemApp.js"
+if [ -f "$SYSAPP" ]; then
+  if ! restore_orig "$SYSAPP"; then
+    if grep -q "this\._disclaimerTime\.remaining = 100;" "$SYSAPP" 2>/dev/null; then
+      sed 's/this\._disclaimerTime\.remaining = 100;/this._disclaimerTime.remaining = 3500;/g' "$SYSAPP" > /tmp/oaam.sysapp
+      if safe_replace /tmp/oaam.sysapp "$SYSAPP"; then
+        echo "  reverted Disclaimer timeout to 3500ms in ${SYSAPP}"
+      fi
+      rm -f /tmp/oaam.sysapp
+    fi
   fi
 fi
 

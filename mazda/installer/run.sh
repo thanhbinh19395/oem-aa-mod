@@ -165,6 +165,352 @@ strip_carplay_ldpath() {
   rm -f /tmp/oaam.clean
 }
 
+# patch_disclaimer / restore_disclaimer
+# Shortens the CMU boot Disclaimer timeout (3500ms -> 100ms) in systemApp.js so
+# it auto-dismisses almost immediately after Opera shows its surface, while still
+# preserving DisposeIntroVideo / ExitDisclaimer / NotifyDisclaimerEnd cleanup.
+patch_disclaimer() {
+  SYSAPP="/jci/gui/apps/system/js/systemApp.js"
+  if [ ! -f "$SYSAPP" ]; then
+    echo "WARNING: ${SYSAPP} absent, Disclaimer timeout not patched"
+    return 0
+  fi
+  bak_orig "$SYSAPP"
+  sed 's/this\._disclaimerTime\.remaining = [0-9][0-9]*;/this._disclaimerTime.remaining = 100;/g' "$SYSAPP" > /tmp/oaam.sysapp
+  if grep -q "this\._disclaimerTime\.remaining = 100;" /tmp/oaam.sysapp &&
+     safe_replace /tmp/oaam.sysapp "$SYSAPP"; then
+    echo "set Disclaimer timeout to 100ms in ${SYSAPP}"
+  else
+    echo "WARNING: failed to patch Disclaimer timeout in ${SYSAPP}, left untouched"
+  fi
+  rm -f /tmp/oaam.sysapp
+}
+
+restore_disclaimer() {
+  SYSAPP="/jci/gui/apps/system/js/systemApp.js"
+  [ -f "$SYSAPP" ] || return 0
+  if ! restore_orig "$SYSAPP"; then
+    if grep -q "this\._disclaimerTime\.remaining = 100;" "$SYSAPP"; then
+      sed 's/this\._disclaimerTime\.remaining = 100;/this._disclaimerTime.remaining = 3500;/g' "$SYSAPP" > /tmp/oaam.sysapp
+      if safe_replace /tmp/oaam.sysapp "$SYSAPP"; then
+        echo "  reverted Disclaimer timeout to 3500ms in ${SYSAPP}"
+      fi
+      rm -f /tmp/oaam.sysapp
+    fi
+  fi
+}
+
+# optimize_sm_conf <conf-path> <mode>
+# Disables verified unused CMU services at startup via a two-pass AWK editor
+# and a strict post-edit verification pass (fail-closed).
+optimize_sm_conf() {
+  conf="$1"
+  opt_mode="${2:-carplay}"
+  [ -f "$conf" ] || return 0
+  bak_orig "$conf"
+
+  opt_work=$(mktemp -d /tmp/oaam.smopt.XXXXXX) || {
+    echo "  WARNING: mktemp failed; skipped CMU service optimization for ${conf}"
+    return 0
+  }
+
+  cat > "${opt_work}/recipe" <<'RECIPE'
+disable jcitv
+disable jcidvd
+disable jciCD
+disable jciDAB
+disable jciSXMS
+disable jciXMMGR
+disable jcitraffic
+disable blm_ira_pandora
+disable irs_server
+disable blm_ira_stitcher
+disable irsstitcher_server
+disable blm_ira_aha
+disable offboard_service
+disable kapture
+disable jciITTS
+disable jciITT
+disable jciVUI
+disable jciVdtcon
+disable jciblmVdt
+disable jciDriverid
+disable jciIdm
+redirect blm_ira_aha stage_ir
+RECIPE
+
+  if [ "$opt_mode" = "carplay" ]; then
+    cat >> "${opt_work}/recipe" <<'RECIPE'
+disable aap_service
+disable jciAAPA
+RECIPE
+  fi
+
+  cat > "${opt_work}/smedit.awk" <<'EDITOR'
+function die(msg) { print "smedit: " msg > "/dev/stderr"; failed = 1; exit 1 }
+function spaces(n,   s) { s = ""; while (n-- > 0) s = s " "; return s }
+function mask(s,   out, p) {
+    out = ""
+    while (s != "") {
+        if (incom) {
+            p = index(s, "-->")
+            if (!p) { out = out spaces(length(s)); s = "" }
+            else { out = out spaces(p + 2); s = substr(s, p + 3); incom = 0 }
+        } else {
+            p = index(s, "<!--")
+            if (!p) { out = out s; s = "" }
+            else { out = out substr(s, 1, p - 1) spaces(4); s = substr(s, p + 4); incom = 1 }
+        }
+    }
+    return out
+}
+function attr(tag, key,   r) {
+    attr_found = 0
+    if (match(tag, "[ \t\r\n]" key "=\"[^\"]*\"")) {
+        attr_found = 1; attr_at = RSTART + 1; attr_len = RLENGTH - 1
+        r = substr(tag, RSTART + length(key) + 3, RLENGTH - length(key) - 4)
+        return r
+    }
+    return ""
+}
+function reaches(node, target,   edge, pair) {
+    if (node == target) return 1
+    if (visited[node] == visit_id || node in dis) return 0
+    visited[node] = visit_id
+    for (edge in deps) {
+        split(edge, pair, SUBSEP)
+        if (pair[1] == node && reaches(pair[2], target)) return 1
+    }
+    return 0
+}
+BEGIN {
+    MODE = MODE == "" ? "edit" : MODE
+    if (MODE != "names") {
+        if (RECIPE == "") die("no recipe")
+        while ((getline ln < RECIPE) > 0) {
+            if (ln ~ /^[ \t]*(#|$)/) continue
+            n = split(ln, f, /[ \t]+/)
+            if (f[1] == "disable" && n == 2) { dis[f[2]] = 1; ndis++ }
+            else if (f[1] == "redirect" && n == 3) red[f[2]] = f[3]
+            else die("bad recipe line: " ln)
+        }
+        close(RECIPE)
+        if (!ndis) die("recipe disables nothing")
+    }
+    pass = MODE == "edit" ? 0 : 2
+}
+FNR == 1 { pass++; incom = 0; owner = ""; lines_in = 0 }
+{
+    line = $0; com_in = incom; m = mask(line); com_out = incom
+    if (MODE != "names") {
+        t = m; nd = gsub(/<dependency[^A-Za-z0-9_]|<dependency$/, "&", t)
+        t = m; nf_ = gsub(/<dependency[ \t]+type="service"[ \t]+value="[^"]*"[ \t]*\/>/, "&", t)
+        t = m; ng = gsub(/<dependency[ \t]+type="[^"]*"[ \t]+value="[^"]*"[ \t]*\/>/, "&", t)
+        if (nd != ng) die("dependency element not on one line, line " FNR)
+        if (ng > 1) die("more than one dependency on line " FNR)
+    }
+    if ((m ~ /<services[^A-Za-z0-9_]/ || m ~ /<services$/) && !match(m, /<services[^A-Za-z0-9_][^>]*>/))
+        die("services tag not on one line " FNR)
+    if (match(m, /<services[^A-Za-z0-9_][^>]*>/) && !have_default) {
+        if (index(substr(line, RSTART, RLENGTH), "'") || substr(line, RSTART, RLENGTH) ~ /[ \t]=|=[ \t]/)
+            die("unsupported attribute syntax on line " FNR)
+        have_default = 1; default_auto = attr(substr(line, RSTART, RLENGTH), "autorun")
+    }
+    tagpos = 0
+    if (m ~ /<service[^A-Za-z0-9_]/ || m ~ /<service$/) {
+        if (gsub(/<service[^A-Za-z0-9_]/, "&", m) > 1) die("two service tags on line " FNR)
+        if (!match(m, /<service[^A-Za-z0-9_][^>]*>/)) die("service tag not closed on line " FNR)
+        tagpos = RSTART; taglen = RLENGTH; tag = substr(line, RSTART, RLENGTH)
+        if (index(tag, "'") || tag ~ /[ \t]=|=[ \t]/) die("unsupported attribute syntax on line " FNR)
+        t_ = tag; if (gsub(/[ \t]autorun=/, "&", t_) > 1) die("autorun given twice on line " FNR)
+        name = attr(tag, "name")
+        if (!attr_found) die("service without a name on line " FNR)
+        if (substr(tag, taglen - 1, 1) != "/") owner = name
+        if (m ~ /<\/service>/) die("service start and end tags on one line " FNR)
+    }
+    if (MODE == "names") { if (tagpos) print name; next }
+    if (pass == 1 && tagpos && name in svc) die("duplicate service definition: " name)
+    if (tagpos) { svc[name] = 1; a_ = attr(tag, "autorun"); auto_of[name] = attr_found ? a_ : (have_default ? default_auto : "?") }
+    if (pass == 1) {
+        if (tagpos && (name in dis)) { if (++found[name] > 1) die("duplicate service definition: " name) }
+        rest = m
+        while (match(rest, /<dependency[ \t]+type="service"[ \t]+value="[^"]*"[ \t]*\/>/)) {
+            d = substr(rest, RSTART, RLENGTH); sub(/^.*value="/, "", d); sub(/".*$/, "", d)
+            if (owner != "") deps[owner SUBSEP d] = 1
+            rest = substr(rest, RSTART + RLENGTH)
+        }
+        if (m ~ /<\/service>/) owner = ""
+        next
+    }
+    if (pass == 2 && MODE == "edit" && FNR == 1) {
+        for (x in dis) if (!(x in found)) die("service not found in config: " x)
+        for (x in red) if (x in dis) {
+            if (!(red[x] in svc)) die("redirect target not defined: " red[x])
+            if (auto_of[red[x]] == "no") die("redirect target does not start: " red[x])
+            if (auto_of[red[x]] == "?" || auto_of[red[x]] == "") die("cannot tell whether redirect target starts: " red[x])
+        }
+    }
+    if (MODE == "check") {
+        if (tagpos && (name in dis)) {
+            seen[name]++
+            if (attr(tag, "autorun") != "no") die("check: " name " is not autorun=no")
+        }
+        rest = m
+        while (match(rest, /<dependency[ \t]+type="service"[ \t]+value="[^"]*"[ \t]*\/>/)) {
+            d = substr(rest, RSTART, RLENGTH); sub(/^.*value="/, "", d); sub(/".*$/, "", d)
+            if (d in dis) die("check: dependency on disabled " d " left on line " FNR)
+            used[d] = FNR
+            rest = substr(rest, RSTART + RLENGTH)
+        }
+        if (m ~ /<\/service>/) owner = ""
+        next
+    }
+    if (tagpos && (name in dis)) {
+        a = attr(tag, "autorun")
+        if (attr_found) {
+            if (a != "no") {
+                p = tagpos + attr_at - 1 + length("autorun=\"")
+                line = substr(line, 1, p - 1) "no" substr(line, p + length(a)); edits++
+                print "smedit: " name " autorun " a " -> no" > "/dev/stderr"
+            }
+        } else {
+            attr(tag, "name"); p = tagpos + attr_at - 1 + attr_len
+            line = substr(line, 1, p - 1) " autorun=\"no\"" substr(line, p); edits++
+            print "smedit: " name " autorun set to no" > "/dev/stderr"
+        }
+        if (m ~ /<dependency[ \t]/) die("dependency on the start tag line " FNR)
+    }
+    if (match(m, /<dependency[ \t]+type="service"[ \t]+value="[^"]*"[ \t]*\/>/)) {
+        ds = RSTART; dl = RLENGTH
+        d = substr(m, ds, dl); sub(/^.*value="/, "", d); sub(/".*$/, "", d)
+        if (d in dis) {
+            if (substr(m, ds + dl) ~ /<dependency[ \t]/) die("two dependencies on line " FNR)
+            if (m != line && (com_in || com_out)) die("comment boundary on an edited line " FNR)
+            t = (d in red) ? red[d] : ""
+            if (t != "" && owner != "" && t != owner && !((owner SUBSEP t) in deps) && !(t in dis)) {
+                visit_id++
+                if (reaches(t, owner)) die("redirect would create a dependency cycle: " owner " -> " t)
+                vp = ds + index(substr(m, ds, dl), "value=\"") + 6
+                line = substr(line, 1, vp - 1) t substr(line, vp + length(d))
+                deps[owner SUBSEP t] = 1; edits++
+                print "smedit: " owner " dependency " d " -> " t > "/dev/stderr"
+            } else if (substr(m, 1, ds - 1) ~ /^[ \t]*$/ && substr(m, ds + dl) ~ /^[ \t]*$/) {
+                edits++
+                print "smedit: " owner " dependency " d " removed" > "/dev/stderr"
+                if (index(substr(line, ds + dl), "<!--")) line = substr(line, 1, ds - 1) substr(line, ds + dl)
+                else { if (m ~ /<\/service>/) owner = ""; next }
+            } else {
+                line = substr(line, 1, ds - 1) substr(line, ds + dl); edits++
+                print "smedit: " owner " dependency " d " removed" > "/dev/stderr"
+            }
+        }
+    }
+    if (m ~ /<\/service>/) owner = ""
+    print line
+}
+END {
+    if (failed) exit 1
+    if (MODE == "check") {
+        for (x in dis) if (seen[x] != 1) die("check: " x " found " (seen[x] + 0) " times")
+        for (x in used) if (!(x in svc)) die("check: dependency on undefined " x " (line " used[x] ")")
+        for (x in red) if ((x in dis) && (red[x] in used) && auto_of[red[x]] == "no") die("check: redirect target " red[x] " does not start")
+    }
+    if (MODE == "edit") print "smedit: " edits " edits" > "/dev/stderr"
+}
+EDITOR
+
+  if awk -v RECIPE="${opt_work}/recipe" -f "${opt_work}/smedit.awk" "$conf" "$conf" > "${opt_work}/patched" &&
+     awk -v MODE=check -v RECIPE="${opt_work}/recipe" -f "${opt_work}/smedit.awk" "${opt_work}/patched" &&
+     safe_replace "${opt_work}/patched" "$conf"; then
+    echo "  optimized CMU services in ${conf} (mode=${opt_mode})"
+  else
+    echo "  WARNING: skipped CMU service optimization for ${conf} (left untouched)"
+  fi
+
+  rm -rf "$opt_work"
+}
+
+# unoptimize_sm_conf <conf-path> <mode>
+# Fallback restore when a pristine .orig backup is unavailable (e.g. partial
+# uninstall while Android Auto remains installed).
+unoptimize_sm_conf() {
+  conf="$1"
+  opt_mode="${2:-all}"
+  [ -f "$conf" ] || return 0
+
+  opt_work=$(mktemp -d /tmp/oaam.smunopt.XXXXXX) || return 1
+  cat > "${opt_work}/unopt.awk" <<'UNOPT'
+BEGIN {
+    split("jcitv jcidvd jciCD jciDAB jciSXMS jciXMMGR jcitraffic blm_ira_pandora irs_server blm_ira_stitcher irsstitcher_server blm_ira_aha offboard_service kapture jciITTS jciITT jciVUI jciVdtcon jciblmVdt jciDriverid jciIdm", base_svcs, " ")
+    for (i in base_svcs) en[base_svcs[i]] = 1
+    if (OPT_MODE == "carplay" || OPT_MODE == "all") {
+        en["aap_service"] = 1
+        en["jciAAPA"] = 1
+    }
+    in_cmt = 0; owner = ""; seen_cd = 0; seen_sxms = 0
+}
+function spaces(n,   s) { s = ""; while (n-- > 0) s = s " "; return s }
+function mask(s,   out, p) {
+    out = ""
+    while (s != "") {
+        if (in_cmt) {
+            p = index(s, "-->")
+            if (!p) { out = out spaces(length(s)); s = "" }
+            else { out = out spaces(p + 2); s = substr(s, p + 3); in_cmt = 0 }
+        } else {
+            p = index(s, "<!--")
+            if (!p) { out = out s; s = "" }
+            else { out = out substr(s, 1, p - 1) spaces(4); s = substr(s, p + 4); in_cmt = 1 }
+        }
+    }
+    return out
+}
+{
+    line = $0; m = mask(line)
+    if (match(m, /<service[ \t]+[^>]*>/)) {
+        tag = substr(line, RSTART, RLENGTH)
+        if (match(tag, /[ \t]name="[^"]*"/)) {
+            name = substr(tag, RSTART + 7, RLENGTH - 8)
+            if (substr(tag, length(tag) - 1, 1) != "/") {
+                owner = name
+                if (owner == "jciMMUI") seen_cd = 0
+                if (owner == "jciXMDATA" || owner == "jcixmad") seen_sxms = 0
+            }
+            if ((name in en) && match(line, /[ \t]autorun="no"/)) {
+                sub(/autorun="no"/, "autorun=\"yes\"", line)
+            }
+        }
+    }
+    if ((owner == "stage_wifi" || owner == "stage_vr" || owner == "stage_gap2") &&
+        m ~ /<dependency[ \t]+type="service"[ \t]+value="stage_ir"[ \t]*\/>/) {
+        sub(/value="stage_ir"/, "value=\"blm_ira_aha\"", line)
+    }
+    if (owner == "jciMMUI" && m ~ /<dependency[ \t]+type="service"[ \t]+value="jciCD"[ \t]*\/>/) {
+        seen_cd = 1
+    }
+    if ((owner == "jciXMDATA" || owner == "jcixmad") && m ~ /<dependency[ \t]+type="service"[ \t]+value="jciSXMS"[ \t]*\/>/) {
+        seen_sxms = 1
+    }
+    if (m ~ /<\/service[ \t]*>/) {
+        if (owner == "jciMMUI" && !seen_cd) {
+            print "            <dependency type=\"service\" value=\"jciCD\"/>"
+        }
+        if ((owner == "jciXMDATA" || owner == "jcixmad") && !seen_sxms) {
+            print "\t\t\t<dependency type=\"service\" value=\"jciSXMS\"/>"
+        }
+        owner = ""
+    }
+    print line
+}
+UNOPT
+
+  if awk -v OPT_MODE="$opt_mode" -f "${opt_work}/unopt.awk" "$conf" > "${opt_work}/restored" &&
+     safe_replace "${opt_work}/restored" "$conf"; then
+    echo "  restored optimized CMU services in ${conf} (mode=${opt_mode})"
+  fi
+  rm -rf "$opt_work"
+}
+
 # patch_service <service-name> <preload-so-abs-path> [extra_environ_line]
 # Injects LD_PRELOAD (+ an optional extra environ_var) into the stanza named
 # <service-name>, in exactly ONE sm config, idempotently and safely.
@@ -723,6 +1069,11 @@ then
     else
       echo "WARNING: ${MASTER} absent, NaviSupported not set"
     fi
+    patch_disclaimer
+    echo "--- optimizing CMU startup services ---"
+    for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do
+      [ -f "$conf" ] && optimize_sm_conf "$conf" "$MODE"
+    done
   fi
 
   sync
@@ -756,6 +1107,7 @@ else
         # the CarPlay LD_LIBRARY_PATH line has no .so token; strip it explicitly
         strip_carplay_ldpath "$conf"
         unpatch_ble_sm_file "$conf"
+        unoptimize_sm_conf "$conf" "all"
       fi
     done
   else
@@ -774,6 +1126,7 @@ else
         [ -f "$conf" ] || continue
         strip_carplay_ldpath "$conf"
         unpatch_ble_sm_file "$conf"
+        unoptimize_sm_conf "$conf" "$MODE"
       done
     fi
     for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf
@@ -809,6 +1162,7 @@ else
       sed -i 's#<name>NaviSupported</name><value>TRUE</value>#<name>NaviSupported</name><value>FALSE</value>#' "$MASTER"
       echo "  reverted NaviSupported=FALSE in ${MASTER}"
     fi
+    restore_disclaimer
   fi
 
   # --- Remove installed libraries and config -----------------------------
