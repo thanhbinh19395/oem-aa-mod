@@ -12,6 +12,7 @@
 
 #include "aes128.h"
 #include "ble_gatt_server.h"
+#include "common/vmhud_ipc.h"
 #include "hci_le_transport.h"
 #include "vmhud_engine.h"
 
@@ -907,6 +908,139 @@ void testNextPollTimeoutAdaptive() {
   printf("  [PASS] testNextPollTimeoutAdaptive\n");
 }
 
+void testVmhudIpcPacketValidationAndRoundTrip() {
+  VmhudIpcPacket p;
+  vmhud_ipc_init(&p);
+  assert(sizeof(p) == 228u);
+  assert(vmhud_ipc_validate(&p, sizeof(p)) == 1);
+
+  p.flags = VMHUD_IPC_FLAG_OVER | VMHUD_IPC_FLAG_NAV | VMHUD_IPC_FLAG_LANE | VMHUD_IPC_FLAG_NEXT;
+  p.splim = 60u;
+  p.nav_icon = 2u;
+  p.nav_dist_m = 350u;
+  p.next_id = 7u;
+  p.next_limit = 80u;
+  p.next_dist_m = 400u;
+  p.lanes[0] = 1u;
+  p.lanes[1] = 30u;
+  vmhud_ipc_set_road(&p, "Nguyễn Thị Minh Khai");
+  assert(vmhud_ipc_validate(&p, sizeof(p)) == 1);
+
+  // Reject bad magic, wrong length, out-of-range fields
+  assert(vmhud_ipc_validate(&p, sizeof(p) - 1u) == 0);
+  VmhudIpcPacket bad = p;
+  bad.magic[0] = 'X';
+  assert(vmhud_ipc_validate(&bad, sizeof(bad)) == 0);
+  bad = p;
+  bad.splim = 250u;
+  assert(vmhud_ipc_validate(&bad, sizeof(bad)) == 0);
+  bad = p;
+  bad.lanes[2] = 71u;
+  assert(vmhud_ipc_validate(&bad, sizeof(bad)) == 0);
+  bad = p;
+  bad.road_len = 200u;
+  assert(vmhud_ipc_validate(&bad, sizeof(bad)) == 0);
+  bad = p;
+  bad.nav_icon = 61u;
+  assert(vmhud_ipc_validate(&bad, sizeof(bad)) == 0);
+
+  // Long UTF-8 string truncation must stay valid UTF-8 and <= VMHUD_IPC_MAX_ROAD
+  std::string longUtf8;
+  for (int i = 0; i < 80; ++i) longUtf8 += "Đường ";
+  vmhud_ipc_set_road(&p, longUtf8.c_str());
+  assert(p.road_len <= VMHUD_IPC_MAX_ROAD);
+  assert(vmhud_ipc_validate(&p, sizeof(p)) == 1);
+  // Last byte must not be a truncated UTF-8 lead byte
+  if (p.road_len > 0) {
+    assert((static_cast<uint8_t>(p.road[p.road_len - 1]) & 0xC0u) != 0xC0u);
+  }
+  printf("  [PASS] testVmhudIpcPacketValidationAndRoundTrip\n");
+}
+
+void testLogPullTailCapWithDeflate() {
+  char logPath[128];
+  snprintf(logPath, sizeof(logPath), "/tmp/vmhud_tailcap_test_%d.log", static_cast<int>(getpid()));
+  const size_t totalSize = 128u * 1024u;
+  std::string content;
+  content.reserve(totalSize);
+  for (size_t i = 0; i < totalSize / 64u; ++i) {
+    char line[65];
+    snprintf(line, sizeof(line), "line=%04zu payload=AAAABBBBCCCCDDDDEEEEFFFFGGGGHHHHIIIIJJJJ\n", i);
+    content.append(line, 64u);
+  }
+  FILE *f = fopen(logPath, "wb");
+  assert(f != nullptr);
+  assert(fwrite(content.data(), 1, content.size(), f) == content.size());
+  fclose(f);
+
+  const std::string expectedTail = content.substr(content.size() - vmhud_ble::VmhudEngine::kMaxLogSlotBytes);
+
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/nonexistent_bridge.log", logPath);
+  vmhud_ble::EngineCallbacks cb;
+  cb.ctx = &h;
+  eng.setCallbacks(cb);
+  vmhud_ble::GattCallbacks gcb;
+  gcb.ctx = &h;
+  gcb.sendAtt = hSendAtt;
+  h.gatt.setCallbacks(gcb);
+
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x02\xF7\x00"), 3);  // MTU 247
+  eng.onBleConnect(1000);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x12\x28\x00\x01\x00"), 5);  // sub FFFB
+  eng.onCphLogSubChange(1);
+
+  const uint8_t pullCmd[3] = {0x02u, 0x02u, 0x01u};  // src=bled, deflate=1
+  eng.onCphCtrlWrite(pullCmd, sizeof(pullCmd), 1000);
+
+  assert(!h.cphLogNotifies.empty());
+  assert(h.cphLogNotifies[0][0] == 0x14u);  // compressed begin
+  const uint32_t rawLen =
+      static_cast<uint32_t>(h.cphLogNotifies[0][5]) |
+      (static_cast<uint32_t>(h.cphLogNotifies[0][6]) << 8) |
+      (static_cast<uint32_t>(h.cphLogNotifies[0][7]) << 16) |
+      (static_cast<uint32_t>(h.cphLogNotifies[0][8]) << 24);
+  assert(rawLen == vmhud_ble::VmhudEngine::kMaxLogSlotBytes);
+
+  std::vector<uint8_t> comp;
+  uint32_t endCrc = 0;
+  bool gotEnd = false;
+  for (size_t safety = 0; safety < 2000 && !gotEnd; ++safety) {
+    const auto &pkt = h.cphLogNotifies.back();
+    if (pkt[0] == 0x11u) {
+      const uint16_t seq = static_cast<uint16_t>(pkt[1]) | (static_cast<uint16_t>(pkt[2]) << 8);
+      comp.insert(comp.end(), pkt.begin() + 3, pkt.end());
+      const uint8_t ack[3] = {0x05u, static_cast<uint8_t>(seq & 0xFFu), static_cast<uint8_t>(seq >> 8)};
+      eng.onCphCtrlWrite(ack, sizeof(ack), 1000 + safety);
+    } else if (pkt[0] == 0x12u) {
+      endCrc = static_cast<uint32_t>(pkt[1]) |
+               (static_cast<uint32_t>(pkt[2]) << 8) |
+               (static_cast<uint32_t>(pkt[3]) << 16) |
+               (static_cast<uint32_t>(pkt[4]) << 24);
+      gotEnd = true;
+    } else {
+      assert(false && "unexpected log packet");
+    }
+  }
+  assert(gotEnd);
+  assert(crc32Full(comp.data(), comp.size()) == endCrc);
+
+  std::vector<uint8_t> out(rawLen);
+  z_stream zs{};
+  assert(inflateInit2(&zs, -15) == Z_OK);
+  zs.next_in = comp.data();
+  zs.avail_in = static_cast<uInt>(comp.size());
+  zs.next_out = out.data();
+  zs.avail_out = static_cast<uInt>(out.size());
+  assert(inflate(&zs, Z_FINISH) == Z_STREAM_END);
+  assert(zs.total_out == rawLen);
+  inflateEnd(&zs);
+  assert(memcmp(out.data(), expectedTail.data(), rawLen) == 0);
+
+  unlink(logPath);
+  printf("  [PASS] testLogPullTailCapWithDeflate\n");
+}
+
 }  // namespace
 
 int main() {
@@ -920,6 +1054,8 @@ int main() {
   testBootStrikeHelper();
   testHciFeedRxBytesBackToBack();
   testNextPollTimeoutAdaptive();
+  testVmhudIpcPacketValidationAndRoundTrip();
+  testLogPullTailCapWithDeflate();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

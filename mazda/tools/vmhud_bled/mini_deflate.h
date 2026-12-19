@@ -117,6 +117,7 @@ inline uint32_t hash3(const uint8_t *p) {
 inline bool deflateRaw(const uint8_t *in, size_t inLen, std::vector<uint8_t> &out) {
   out.clear();
   if (inLen > 0 && !in) return false;
+  out.reserve(inLen / 2u + 64u);
 
   out.reserve((inLen / 4u) + 16u);
   detail::BitWriter bw(out);

@@ -59,6 +59,8 @@ class VmhudEngine {
   static constexpr uint64_t kNavRefreshMs          = 2000ull;
   static constexpr uint64_t kLogAckTimeoutMs       = 5000ull;
   static constexpr size_t   kMaxRoadBytes          = 192u;
+  static constexpr size_t   kMaxLogSlotBytes       = 64u * 1024u;
+  static constexpr size_t   kMaxBridgeLogBytes     = 256u * 1024u;
 
   VmhudEngine(BleGattServer &gatt,
               const char *bridgeLogPath = "/tmp/carplay_bridge.log",
@@ -992,7 +994,7 @@ class VmhudEngine {
     logTx_.waitingAck = false;
   }
 
-  void logTxAddSlot(const char *path, const char *header) {
+  void logTxAddSlot(const char *path, const char *header, size_t maxBytes = kMaxLogSlotBytes) {
     if (!path || logTx_.slotCount >= kMaxLogSlots) return;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return;
@@ -1001,12 +1003,19 @@ class VmhudEngine {
       close(fd);
       return;
     }
+    size_t sz = static_cast<size_t>(st.st_size);
+    if (maxBytes > 0u && sz > maxBytes) {
+      const off_t skip = static_cast<off_t>(sz - maxBytes);
+      if (lseek(fd, skip, SEEK_SET) == skip) {
+        sz = maxBytes;
+      }
+    }
     int idx = logTx_.slotCount++;
     if (idx == 0 && header && header[0] == '\n') {
       ++header;
     }
     logTx_.fds[idx] = fd;
-    logTx_.rem[idx] = static_cast<size_t>(st.st_size);
+    logTx_.rem[idx] = sz;
     logTx_.hdr[idx] = header;
     logTx_.hdrOff[idx] = 0;
     logTx_.hdrLen[idx] = header ? strlen(header) : 0;
@@ -1106,24 +1115,24 @@ class VmhudEngine {
     logTx_.crc = 0xFFFFFFFFu;
 
     if (srcArg == 1u) {
-      logTxAddSlot(bridgeLogPath_, nullptr);
+      logTxAddSlot(bridgeLogPath_, nullptr, kMaxBridgeLogBytes);
     } else if (srcArg == 2u) {
       if (!daemonLogPath_ && !shimJsonPath_ && !muxLogPath_ && !bootLogPath_) {
-        logTxAddSlot(bledLogPath_, nullptr);
+        logTxAddSlot(bledLogPath_, nullptr, kMaxLogSlotBytes);
       } else {
-        logTxAddSlot(daemonLogPath_, "=== vmhud_bled_daemon.log ===\n");
-        logTxAddSlot(bledLogPath_, "\n=== vmhud_bled.log ===\n");
-        logTxAddSlot(shimJsonPath_, "\n=== vmhud-ble/shim.json ===\n");
-        logTxAddSlot(muxLogPath_, "\n=== vmhud-ble/mux.log ===\n");
-        logTxAddSlot(bootLogPath_, "\n=== vmhud-ble/boot.log ===\n");
+        logTxAddSlot(daemonLogPath_, "=== vmhud_bled_daemon.log ===\n", kMaxLogSlotBytes);
+        logTxAddSlot(bledLogPath_, "\n=== vmhud_bled.log ===\n", kMaxLogSlotBytes);
+        logTxAddSlot(shimJsonPath_, "\n=== vmhud-ble/shim.json ===\n", kMaxLogSlotBytes);
+        logTxAddSlot(muxLogPath_, "\n=== vmhud-ble/mux.log ===\n", kMaxLogSlotBytes);
+        logTxAddSlot(bootLogPath_, "\n=== vmhud-ble/boot.log ===\n", kMaxLogSlotBytes);
       }
     } else {
-      logTxAddSlot(bridgeLogPath_, "=== carplay_bridge.log ===\n");
-      logTxAddSlot(daemonLogPath_, "\n=== vmhud_bled_daemon.log ===\n");
-      logTxAddSlot(bledLogPath_, "\n=== vmhud_bled.log ===\n");
-      logTxAddSlot(shimJsonPath_, "\n=== vmhud-ble/shim.json ===\n");
-      logTxAddSlot(muxLogPath_, "\n=== vmhud-ble/mux.log ===\n");
-      logTxAddSlot(bootLogPath_, "\n=== vmhud-ble/boot.log ===\n");
+      logTxAddSlot(bridgeLogPath_, "=== carplay_bridge.log ===\n", kMaxBridgeLogBytes);
+      logTxAddSlot(daemonLogPath_, "\n=== vmhud_bled_daemon.log ===\n", kMaxLogSlotBytes);
+      logTxAddSlot(bledLogPath_, "\n=== vmhud_bled.log ===\n", kMaxLogSlotBytes);
+      logTxAddSlot(shimJsonPath_, "\n=== vmhud-ble/shim.json ===\n", kMaxLogSlotBytes);
+      logTxAddSlot(muxLogPath_, "\n=== vmhud-ble/mux.log ===\n", kMaxLogSlotBytes);
+      logTxAddSlot(bootLogPath_, "\n=== vmhud-ble/boot.log ===\n", kMaxLogSlotBytes);
     }
 
     size_t total = 0;

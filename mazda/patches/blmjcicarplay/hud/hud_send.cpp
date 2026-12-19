@@ -44,6 +44,7 @@
 #include "common/oem_lane_glyph.h"        // OEM lane code -> cluster glyph (Table A/B)
 #include "common/thread_util.h"           // preload_thread_create (256 KiB bounded stack)
 #include "common/translit.h"              // hud_translit::fold() — shared Latin street-name fold
+#include "common/vmhud_ipc.h"             // binary @vmhud_hud datagram IPC
 
 #include <cstring>
 #include <cstddef>
@@ -873,22 +874,96 @@ static int open_wake_socket()
 #endif
 }
 
-// Drain the abstract @vmhud_hud socket (1-byte control/wakeup datagrams).
-static bool drain_wake_socket(int wake_fd)
+// Decode a validated binary VmhudIpcPacket directly into the cached HUD fields.
+struct VmhudIpcInbox {
+    bool           has_pkt = false;
+    bool           legacy_wake = false;
+    int64_t        last_pkt_ms = 0;
+    VmhudIpcPacket pkt = {};
+};
+
+static void apply_ipc_packet(const VmhudIpcPacket &p,
+                             uint16_t &cached_splim,
+                             bool &cached_over,
+                             bool &cached_has_inc,
+                             hud_next_splim::IncomingAlert &cached_inc_alert,
+                             bool &cached_has_vmnav,
+                             NaviSnapshot &cached_vmnav,
+                             bool &cached_has_vmlane,
+                             uint8_t cached_vmlane[8])
+{
+    cached_splim = p.splim;
+    cached_over  = (cached_splim != 0u) && ((p.flags & VMHUD_IPC_FLAG_OVER) != 0u);
+
+    if ((p.flags & VMHUD_IPC_FLAG_NEXT) != 0u &&
+        p.next_id != 0u && p.next_limit >= 5u && p.next_limit <= 200u) {
+        cached_has_inc = true;
+        cached_inc_alert.id     = p.next_id;
+        cached_inc_alert.limit  = p.next_limit;
+        cached_inc_alert.dist_m = p.next_dist_m;
+    } else {
+        cached_has_inc = false;
+    }
+
+    if ((p.flags & VMHUD_IPC_FLAG_NAV) != 0u && p.nav_icon >= 1u && p.nav_icon <= 60u) {
+        cached_has_vmnav = true;
+        std::memset(&cached_vmnav, 0, sizeof(cached_vmnav));
+        cached_vmnav.direct_icon = p.nav_icon;
+        if (p.nav_dist_m < 1000u) {
+            cached_vmnav.distance_dec  = static_cast<int32_t>(p.nav_dist_m * 10u);
+            cached_vmnav.distance_unit = 1;  // METERS
+        } else {
+            cached_vmnav.distance_dec  = static_cast<int32_t>(p.nav_dist_m / 100u);
+            cached_vmnav.distance_unit = 3;  // KILOMETERS
+        }
+        const size_t rlen = (p.road_len <= VMHUD_IPC_MAX_ROAD) ? p.road_len : VMHUD_IPC_MAX_ROAD;
+        if (rlen > 0u) {
+            const size_t cap = sizeof(cached_vmnav.road_name) - 1u;
+            const size_t n = (rlen < cap) ? rlen : cap;
+            std::memcpy(cached_vmnav.road_name, p.road, n);
+            cached_vmnav.road_name[n] = '\0';
+        }
+    } else {
+        cached_has_vmnav = false;
+    }
+
+    bool any_lane = false;
+    if ((p.flags & VMHUD_IPC_FLAG_LANE) != 0u) {
+        for (int i = 0; i < 8; ++i) {
+            cached_vmlane[i] = p.lanes[i];
+            if (p.lanes[i] != 0u) any_lane = true;
+        }
+    } else {
+        std::memset(cached_vmlane, 0, 8u);
+    }
+    cached_has_vmlane = any_lane;
+}
+
+// Drain the abstract @vmhud_hud socket (binary VmhudIpcPacket or 1-byte control).
+static bool drain_wake_socket(int wake_fd, VmhudIpcInbox &inbox)
 {
     bool telemetry_wake = false;
     if (wake_fd < 0) return false;
-    char drain[32];
+    uint8_t buf[256];
     ssize_t rn;
-    while ((rn = ::recv(wake_fd, drain, sizeof(drain), MSG_DONTWAIT)) > 0) {
+    while ((rn = ::recv(wake_fd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
+        if (rn == static_cast<ssize_t>(sizeof(VmhudIpcPacket)) &&
+            vmhud_ipc_validate(buf, static_cast<size_t>(rn))) {
+            std::memcpy(&inbox.pkt, buf, sizeof(VmhudIpcPacket));
+            inbox.has_pkt = true;
+            inbox.last_pkt_ms = mono_ms();
+            telemetry_wake = true;
+            continue;
+        }
         for (ssize_t i = 0; i < rn; ++i) {
-            if (drain[i] == 'D') {
+            if (buf[i] == 'D') {
                 libpatch_set_runtime_debug(true);
                 LOGD("=== runtime debug ENABLED ===");
-            } else if (drain[i] == 'd') {
+            } else if (buf[i] == 'd') {
                 libpatch_set_runtime_debug(false);
                 carplay_truncate_log();
             } else {
+                inbox.legacy_wake = true;
                 telemetry_wake = true;
             }
         }
@@ -947,6 +1022,9 @@ void *sender_main(void *)
     bool           prev_vmnav = false;
     bool           pending_restore = false;
     bool           ipc_woke = false;
+    bool           ipc_binary_active = false;
+    VmhudIpcInbox  ipc_inbox = {};
+    int64_t        last_ipc_pkt_ms = 0;
     bool           keepalive_due = false;
     int64_t        next_keepalive_ms = mono_ms() + 500LL;
     int64_t        last_file_poll_ms = 0;
@@ -985,25 +1063,57 @@ void *sender_main(void *)
         }
 
         const int64_t now_ms = mono_ms();
-        // Once splim_seriald/vmhud_bled event-driven wakeups are active, only re-poll /tmp/*
-        // every 2 s in steady state for staleness expiry (75% fewer file syscalls);
-        // any real change wakes us immediately via ipc_woke (<1 ms).
-        const int64_t poll_interval_ms =
-            g_splim_ipc_seen.load(std::memory_order_relaxed) ? 2000LL : 500LL;
-        const bool should_poll_files =
-            ipc_woke || (last_file_poll_ms == 0) ||
-            ((now_ms - last_file_poll_ms) >= poll_interval_ms);
-        ipc_woke = false;
+        if (ipc_inbox.has_pkt) {
+            ipc_inbox.has_pkt = false;
+            ipc_inbox.legacy_wake = false;
+            ipc_binary_active = true;
+            last_ipc_pkt_ms = ipc_inbox.last_pkt_ms;
+            apply_ipc_packet(ipc_inbox.pkt, cached_splim, cached_over,
+                             cached_has_inc, cached_inc_alert,
+                             cached_has_vmnav, cached_vmnav,
+                             cached_has_vmlane, cached_vmlane);
+            ipc_woke = false;
+        } else if (ipc_binary_active) {
+            const int64_t age_ms = now_ms - last_ipc_pkt_ms;
+            if (age_ms > 8000LL || ipc_inbox.legacy_wake) {
+                ipc_binary_active = false;
+                cached_splim = 0;
+                cached_over = false;
+                cached_has_inc = false;
+                cached_has_vmnav = false;
+                cached_has_vmlane = false;
+                std::memset(cached_vmlane, 0, sizeof(cached_vmlane));
+                last_file_poll_ms = 0;
+            } else if (age_ms > 6000LL) {
+                cached_over = false;
+                cached_has_vmnav = false;
+                cached_has_vmlane = false;
+                std::memset(cached_vmlane, 0, sizeof(cached_vmlane));
+            }
+        }
 
-        if (should_poll_files) {
-            last_file_poll_ms = now_ms;
-            cached_splim = read_splim();
-            cached_over = (cached_splim != 0 && read_over());
-            cached_has_inc = read_vmnextsplim(cached_inc_alert);
-            cached_has_vmnav = (!g_have_guidance.load(std::memory_order_acquire) &&
-                                read_vmnav(cached_vmnav));
-            cached_has_vmlane = (!g_have_guidance.load(std::memory_order_acquire) &&
-                                 read_vmlane(cached_vmlane));
+        if (!ipc_binary_active) {
+            // Once legacy event-driven wakeups are active, only re-poll /tmp/*
+            // every 2 s in steady state for staleness expiry (75% fewer file syscalls);
+            // any real change wakes us immediately via ipc_woke (<1 ms).
+            const int64_t poll_interval_ms =
+                g_splim_ipc_seen.load(std::memory_order_relaxed) ? 2000LL : 500LL;
+            const bool should_poll_files =
+                ipc_woke || ipc_inbox.legacy_wake || (last_file_poll_ms == 0) ||
+                ((now_ms - last_file_poll_ms) >= poll_interval_ms);
+            ipc_woke = false;
+            ipc_inbox.legacy_wake = false;
+
+            if (should_poll_files) {
+                last_file_poll_ms = now_ms;
+                cached_splim = read_splim();
+                cached_over = (cached_splim != 0 && read_over());
+                cached_has_inc = read_vmnextsplim(cached_inc_alert);
+                cached_has_vmnav = (!g_have_guidance.load(std::memory_order_acquire) &&
+                                    read_vmnav(cached_vmnav));
+                cached_has_vmlane = (!g_have_guidance.load(std::memory_order_acquire) &&
+                                     read_vmlane(cached_vmlane));
+            }
         }
 
         uint16_t splim = cached_splim;
@@ -1022,6 +1132,7 @@ void *sender_main(void *)
             LOGD("hud: CarPlay session gone -> full HUD wipe (incl sign)");
             next_ctrl.on_full_clear();
             pending_restore = false;
+            ipc_binary_active = false;
             last_file_poll_ms = 0;
             cached_splim = 0;
             cached_over = false;
@@ -1096,7 +1207,14 @@ void *sender_main(void *)
                 }
             } else if (run_nav_clear) {
                 NaviSnapshot vmnav_snap;
-                if (read_vmnav(vmnav_snap)) {
+                bool have_vmnav_handover = false;
+                if (ipc_binary_active && cached_has_vmnav) {
+                    vmnav_snap = cached_vmnav;
+                    if (cached_has_vmlane) {
+                        std::memcpy(vmnav_snap.lanes, cached_vmlane, sizeof(vmnav_snap.lanes));
+                    }
+                    have_vmnav_handover = true;
+                } else if (!ipc_binary_active && read_vmnav(vmnav_snap)) {
                     cached_vmnav = vmnav_snap;
                     cached_has_vmnav = true;
                     if (read_vmlane(cached_vmlane)) {
@@ -1106,6 +1224,9 @@ void *sender_main(void *)
                         cached_has_vmlane = false;
                         std::memset(cached_vmlane, 0, sizeof(cached_vmlane));
                     }
+                    have_vmnav_handover = true;
+                }
+                if (have_vmnav_handover) {
                     if (over) {
                         apply_overspeed_snap(vmnav_snap);
                     }
@@ -1276,7 +1397,7 @@ void *sender_main(void *)
                     drain_wake_pipe(g_wake_pipe[0]);
                 }
                 if (sock_idx >= 0 && (pfds[sock_idx].revents & POLLIN)) {
-                    if (drain_wake_socket(wake_fd)) {
+                    if (drain_wake_socket(wake_fd, ipc_inbox)) {
                         ipc_woke = true;
                     }
                 }

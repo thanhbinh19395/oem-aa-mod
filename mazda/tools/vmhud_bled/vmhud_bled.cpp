@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "ble_gatt_server.h"
+#include "common/vmhud_ipc.h"
 #include "hci_le_transport.h"
 #include "vmhud_engine.h"
 
@@ -163,8 +164,8 @@ void closeWakeSocket() {
   }
 }
 
-void notifyHudEvent(char code) {
-  if (g_wakeFd < 0) return;
+bool notifyHudPacket(const void *buf, size_t len) {
+  if (g_wakeFd < 0 || !buf || len == 0) return false;
   struct sockaddr_un addr {};
   addr.sun_family = AF_UNIX;
   const size_t nameLen = strlen(kHudWakeSockName);
@@ -177,8 +178,13 @@ void notifyHudEvent(char code) {
 #else
   const int flags = MSG_DONTWAIT;
 #endif
-  (void)sendto(g_wakeFd, &code, 1, flags,
-               reinterpret_cast<const struct sockaddr *>(&addr), addrLen);
+  ssize_t sent = sendto(g_wakeFd, buf, len, flags,
+                        reinterpret_cast<const struct sockaddr *>(&addr), addrLen);
+  return sent == static_cast<ssize_t>(len);
+}
+
+void notifyHudEvent(char code) {
+  (void)notifyHudPacket(&code, 1u);
 }
 
 int acquireLock() {
@@ -204,57 +210,159 @@ void releaseLock() {
   }
 }
 
+enum TmpSlot {
+  kTmpSplim = 0,
+  kTmpOver  = 1,
+  kTmpNext  = 2,
+  kTmpNav   = 3,
+  kTmpLane  = 4,
+};
+
 struct DaemonCtx {
   vmhud_ble::HciLeTransport *hci;
   vmhud_ble::BleGattServer  *gatt;
   vmhud_ble::VmhudEngine    *engine;
+  VmhudIpcPacket             ipcState;
+  bool                       ipcDirty = false;
+  bool                       tmpDirty[5] = {};
 };
 
-void cbWriteSplim(void *, int limit) {
+bool pushIpcSnapshot(DaemonCtx *d) {
+  if (!d) return false;
+  const bool ok = notifyHudPacket(&d->ipcState, sizeof(d->ipcState));
+  d->ipcDirty = !ok;
+  return ok;
+}
+
+void cbWriteSplim(void *ctx, int limit) {
   if (limit < 5 || limit > 200) return;
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.splim = static_cast<uint8_t>(limit);
+    if (pushIpcSnapshot(d)) {
+      if (d->tmpDirty[kTmpSplim]) {
+        unlink(kSplimPath);
+        unlink(kSplimTmp);
+        d->tmpDirty[kTmpSplim] = false;
+      }
+      return;
+    }
+  }
   char buf[48];
   int n = snprintf(buf, sizeof(buf), "%d %ld\n", limit, monotonicSec());
   if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
-    (void)atomicWriteFile(kSplimTmp, kSplimPath, buf, static_cast<size_t>(n));
+    if (atomicWriteFile(kSplimTmp, kSplimPath, buf, static_cast<size_t>(n)) && d) {
+      d->tmpDirty[kTmpSplim] = true;
+    }
   }
 }
 
-void cbClearSplim(void *) {
+void cbClearSplim(void *ctx) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.splim = 0u;
+    (void)pushIpcSnapshot(d);
+    if (!d->tmpDirty[kTmpSplim]) return;
+    d->tmpDirty[kTmpSplim] = false;
+  }
   unlink(kSplimPath);
   unlink(kSplimTmp);
 }
 
-void cbWriteOver(void *) {
+void cbWriteOver(void *ctx) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.flags |= VMHUD_IPC_FLAG_OVER;
+    if (pushIpcSnapshot(d)) {
+      if (d->tmpDirty[kTmpOver]) {
+        unlink(kSplimOverPath);
+        unlink(kSplimOverTmp);
+        d->tmpDirty[kTmpOver] = false;
+      }
+      return;
+    }
+  }
   char buf[48];
   int n = snprintf(buf, sizeof(buf), "1 %ld\n", monotonicSec());
   if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
-    (void)atomicWriteFile(kSplimOverTmp, kSplimOverPath, buf, static_cast<size_t>(n));
+    if (atomicWriteFile(kSplimOverTmp, kSplimOverPath, buf, static_cast<size_t>(n)) && d) {
+      d->tmpDirty[kTmpOver] = true;
+    }
   }
 }
 
-void cbClearOver(void *) {
+void cbClearOver(void *ctx) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.flags &= static_cast<uint8_t>(~VMHUD_IPC_FLAG_OVER);
+    (void)pushIpcSnapshot(d);
+    if (!d->tmpDirty[kTmpOver]) return;
+    d->tmpDirty[kTmpOver] = false;
+  }
   unlink(kSplimOverPath);
   unlink(kSplimOverTmp);
 }
 
-void cbWriteNextSplim(void *, uint32_t id, int limit, uint32_t distM) {
+void cbWriteNextSplim(void *ctx, uint32_t id, int limit, uint32_t distM) {
   if (id == 0 || limit < 5 || limit > 200 || distM > 999000u) return;
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.flags |= VMHUD_IPC_FLAG_NEXT;
+    d->ipcState.next_id = id;
+    d->ipcState.next_limit = static_cast<uint8_t>(limit);
+    d->ipcState.next_dist_m = distM;
+    if (pushIpcSnapshot(d)) {
+      if (d->tmpDirty[kTmpNext]) {
+        unlink(kVmnextPath);
+        unlink(kVmnextTmp);
+        d->tmpDirty[kTmpNext] = false;
+      }
+      return;
+    }
+  }
   char buf[80];
   int n = snprintf(buf, sizeof(buf), "%lu %d %lu %ld\n",
                    static_cast<unsigned long>(id), limit,
                    static_cast<unsigned long>(distM), monotonicSec());
   if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
-    (void)atomicWriteFile(kVmnextTmp, kVmnextPath, buf, static_cast<size_t>(n));
+    if (atomicWriteFile(kVmnextTmp, kVmnextPath, buf, static_cast<size_t>(n)) && d) {
+      d->tmpDirty[kTmpNext] = true;
+    }
   }
 }
 
-void cbClearNextSplim(void *) {
+void cbClearNextSplim(void *ctx) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.flags &= static_cast<uint8_t>(~VMHUD_IPC_FLAG_NEXT);
+    d->ipcState.next_id = 0u;
+    d->ipcState.next_limit = 0u;
+    d->ipcState.next_dist_m = 0u;
+    (void)pushIpcSnapshot(d);
+    if (!d->tmpDirty[kTmpNext]) return;
+    d->tmpDirty[kTmpNext] = false;
+  }
   unlink(kVmnextPath);
   unlink(kVmnextTmp);
 }
 
-void cbWriteNav(void *, int icon, uint32_t distM, const char *road) {
+void cbWriteNav(void *ctx, int icon, uint32_t distM, const char *road) {
   if (icon < 1 || icon > 60 || distM > 999000u) return;
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.flags |= VMHUD_IPC_FLAG_NAV;
+    d->ipcState.nav_icon = static_cast<uint8_t>(icon);
+    d->ipcState.nav_dist_m = distM;
+    vmhud_ipc_set_road(&d->ipcState, road);
+    if (pushIpcSnapshot(d)) {
+      if (d->tmpDirty[kTmpNav]) {
+        unlink(kVmnavPath);
+        unlink(kVmnavTmp);
+        d->tmpDirty[kTmpNav] = false;
+      }
+      return;
+    }
+  }
   char buf[320];
   int n;
   long ts = monotonicSec();
@@ -266,35 +374,79 @@ void cbWriteNav(void *, int icon, uint32_t distM, const char *road) {
                  static_cast<unsigned long>(distM), ts);
   }
   if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
-    (void)atomicWriteFile(kVmnavTmp, kVmnavPath, buf, static_cast<size_t>(n));
+    if (atomicWriteFile(kVmnavTmp, kVmnavPath, buf, static_cast<size_t>(n)) && d) {
+      d->tmpDirty[kTmpNav] = true;
+    }
   }
 }
 
-void cbClearNav(void *) {
+void cbClearNav(void *ctx) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.flags &= static_cast<uint8_t>(~VMHUD_IPC_FLAG_NAV);
+    d->ipcState.nav_icon = 0u;
+    d->ipcState.nav_dist_m = 0u;
+    vmhud_ipc_set_road(&d->ipcState, nullptr);
+    (void)pushIpcSnapshot(d);
+    if (!d->tmpDirty[kTmpNav]) return;
+    d->tmpDirty[kTmpNav] = false;
+  }
   unlink(kVmnavPath);
   unlink(kVmnavTmp);
 }
 
-void cbWriteLane(void *, const uint8_t lanes[8]) {
+void cbWriteLane(void *ctx, const uint8_t lanes[8]) {
   if (!lanes) return;
   for (int i = 0; i < 8; ++i) {
     if (lanes[i] > 70u) return;
+  }
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.flags |= VMHUD_IPC_FLAG_LANE;
+    memcpy(d->ipcState.lanes, lanes, 8u);
+    if (pushIpcSnapshot(d)) {
+      if (d->tmpDirty[kTmpLane]) {
+        unlink(kVmlanePath);
+        unlink(kVmlaneTmp);
+        d->tmpDirty[kTmpLane] = false;
+      }
+      return;
+    }
   }
   char buf[64];
   int n = snprintf(buf, sizeof(buf), "%u %u %u %u %u %u %u %u %ld\n",
                    lanes[0], lanes[1], lanes[2], lanes[3],
                    lanes[4], lanes[5], lanes[6], lanes[7], monotonicSec());
   if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
-    (void)atomicWriteFile(kVmlaneTmp, kVmlanePath, buf, static_cast<size_t>(n));
+    if (atomicWriteFile(kVmlaneTmp, kVmlanePath, buf, static_cast<size_t>(n)) && d) {
+      d->tmpDirty[kTmpLane] = true;
+    }
   }
 }
 
-void cbClearLane(void *) {
+void cbClearLane(void *ctx) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.flags &= static_cast<uint8_t>(~VMHUD_IPC_FLAG_LANE);
+    memset(d->ipcState.lanes, 0, 8u);
+    (void)pushIpcSnapshot(d);
+    if (!d->tmpDirty[kTmpLane]) return;
+    d->tmpDirty[kTmpLane] = false;
+  }
   unlink(kVmlanePath);
   unlink(kVmlaneTmp);
 }
 
-void cbWakeHud(void *, char code) {
+void cbWakeHud(void *ctx, char code) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (code == 'W' && d) {
+    if (d->ipcDirty) {
+      if (!pushIpcSnapshot(d)) {
+        notifyHudEvent('W');
+      }
+    }
+    return;
+  }
   notifyHudEvent(code);
 }
 
@@ -469,7 +621,11 @@ int main(int argc, char **argv) {
   vmhud_ble::VmhudEngine engine(gatt, kBridgeLogPath, kBledLogPath,
                                 kDaemonLogPath, kShimJsonPath, kMuxLogPath, kBootLogPath);
 
-  DaemonCtx dctx {&hci, &gatt, &engine};
+  DaemonCtx dctx;
+  dctx.hci = &hci;
+  dctx.gatt = &gatt;
+  dctx.engine = &engine;
+  vmhud_ipc_init(&dctx.ipcState);
 
   vmhud_ble::GattCallbacks gcb;
   gcb.ctx = &dctx;

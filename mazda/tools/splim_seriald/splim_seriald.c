@@ -42,6 +42,8 @@
 #include <sys/syscall.h>
 #endif
 
+#include "common/vmhud_ipc.h"
+
 #ifndef O_CLOEXEC
 #define O_CLOEXEC 0
 #endif
@@ -83,6 +85,17 @@ static int g_lock_fd = -1;
 static int g_wake_fd = -1;
 static int g_debug_enabled = 0;
 static int g_serial_log_fd = -1;
+static VmhudIpcPacket g_ipc;
+static int g_ipc_dirty = 0;
+static int g_tmp_dirty[5] = { 0, 0, 0, 0, 0 };
+
+enum {
+    TMP_SPLIM = 0,
+    TMP_OVER  = 1,
+    TMP_NEXT  = 2,
+    TMP_NAV   = 3,
+    TMP_LANE  = 4
+};
 
 static void on_signal(int sig) { (void)sig; g_stop = 1; }
 
@@ -150,13 +163,12 @@ static void close_hud_wake_socket(void)
     }
 }
 
-// Fire-and-forget 1-byte datagram to wake hud_send.cpp's poll() immediately (<1 ms).
+// Fire-and-forget datagram to wake hud_send.cpp's poll() immediately (<1 ms).
 // Safe when blmjcicarplay is not running (ECONNREFUSED, non-blocking, ~2 us).
-// Event codes: 'W' = telemetry wakeup, 'D' = runtime debug ON, 'd' = runtime debug OFF.
-static void notify_hud_event(char code)
+static int notify_hud_packet(const void *buf, size_t len)
 {
-    if (g_wake_fd < 0)
-        return;
+    if (g_wake_fd < 0 || !buf || len == 0)
+        return 0;
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
@@ -165,13 +177,29 @@ static void notify_hud_event(char code)
     memcpy(addr.sun_path + 1, HUD_WAKE_SOCK_NAME, name_len);
     const socklen_t addr_len =
         (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
-    (void)sendto(g_wake_fd, &code, 1, MSG_DONTWAIT | MSG_NOSIGNAL,
-                 (const struct sockaddr *)&addr, addr_len);
+    ssize_t s = sendto(g_wake_fd, buf, len, MSG_DONTWAIT | MSG_NOSIGNAL,
+                       (const struct sockaddr *)&addr, addr_len);
+    return (s == (ssize_t)len) ? 1 : 0;
+}
+
+static void notify_hud_event(char code)
+{
+    (void)notify_hud_packet(&code, 1u);
+}
+
+static int push_ipc_snapshot(void)
+{
+    int ok = notify_hud_packet(&g_ipc, sizeof(g_ipc));
+    g_ipc_dirty = !ok;
+    return ok;
 }
 
 static void notify_hud_wakeup(void)
 {
-    notify_hud_event('W');
+    if (g_ipc_dirty) {
+        if (!push_ipc_snapshot())
+            notify_hud_event('W');
+    }
 }
 
 // Monotonic seconds via CLOCK_MONOTONIC syscall (no -lrt needed on glibc 2.11),
@@ -243,6 +271,16 @@ static int write_splim(int limit)
     if (limit < 5 || limit > 200)
         return -1;
 
+    g_ipc.splim = (uint8_t)limit;
+    if (push_ipc_snapshot()) {
+        if (g_tmp_dirty[TMP_SPLIM]) {
+            unlink(SPLIM_PATH);
+            unlink(SPLIM_TMP);
+            g_tmp_dirty[TMP_SPLIM] = 0;
+        }
+        return 0;
+    }
+
     char buf[48];
     int blen = snprintf(buf, sizeof(buf), "%d %ld\n", limit, monotonic_sec());
     if (blen <= 0 || (size_t)blen >= sizeof(buf))
@@ -265,23 +303,44 @@ static int write_splim(int limit)
         unlink(SPLIM_TMP);
         return -1;
     }
+    g_tmp_dirty[TMP_SPLIM] = 1;
     return 0;
 }
 
 static void clear_splim(void)
 {
+    g_ipc.splim = 0u;
+    (void)push_ipc_snapshot();
+    if (!g_tmp_dirty[TMP_SPLIM])
+        return;
+    g_tmp_dirty[TMP_SPLIM] = 0;
     unlink(SPLIM_PATH);
     unlink(SPLIM_TMP);
 }
 
 static void clear_splim_over(void)
 {
+    g_ipc.flags &= (uint8_t)(~VMHUD_IPC_FLAG_OVER);
+    (void)push_ipc_snapshot();
+    if (!g_tmp_dirty[TMP_OVER])
+        return;
+    g_tmp_dirty[TMP_OVER] = 0;
     unlink(SPLIM_OVER_PATH);
     unlink(SPLIM_OVER_TMP);
 }
 
 static int write_splim_over(void)
 {
+    g_ipc.flags |= VMHUD_IPC_FLAG_OVER;
+    if (push_ipc_snapshot()) {
+        if (g_tmp_dirty[TMP_OVER]) {
+            unlink(SPLIM_OVER_PATH);
+            unlink(SPLIM_OVER_TMP);
+            g_tmp_dirty[TMP_OVER] = 0;
+        }
+        return 0;
+    }
+
     char buf[48];
     int blen = snprintf(buf, sizeof(buf), "1 %ld\n", monotonic_sec());
     if (blen <= 0 || (size_t)blen >= sizeof(buf))
@@ -304,17 +363,32 @@ static int write_splim_over(void)
         unlink(SPLIM_OVER_TMP);
         return -1;
     }
+    g_tmp_dirty[TMP_OVER] = 1;
     return 0;
 }
 
 static void clear_vmnav(void)
 {
+    g_ipc.flags &= (uint8_t)(~VMHUD_IPC_FLAG_NAV);
+    g_ipc.nav_icon = 0u;
+    g_ipc.nav_dist_m = 0u;
+    vmhud_ipc_set_road(&g_ipc, NULL);
+    (void)push_ipc_snapshot();
+    if (!g_tmp_dirty[TMP_NAV])
+        return;
+    g_tmp_dirty[TMP_NAV] = 0;
     unlink(VMNAV_PATH);
     unlink(VMNAV_TMP);
 }
 
 static void clear_vmlane(void)
 {
+    g_ipc.flags &= (uint8_t)(~VMHUD_IPC_FLAG_LANE);
+    memset(g_ipc.lanes, 0, 8u);
+    (void)push_ipc_snapshot();
+    if (!g_tmp_dirty[TMP_LANE])
+        return;
+    g_tmp_dirty[TMP_LANE] = 0;
     unlink(VMLANE_PATH);
     unlink(VMLANE_TMP);
 }
@@ -326,6 +400,18 @@ static int write_vmlane(const unsigned int lanes[8])
     for (int i = 0; i < 8; i++) {
         if (lanes[i] > 70u)
             return -1;
+    }
+
+    g_ipc.flags |= VMHUD_IPC_FLAG_LANE;
+    for (int i = 0; i < 8; i++)
+        g_ipc.lanes[i] = (uint8_t)lanes[i];
+    if (push_ipc_snapshot()) {
+        if (g_tmp_dirty[TMP_LANE]) {
+            unlink(VMLANE_PATH);
+            unlink(VMLANE_TMP);
+            g_tmp_dirty[TMP_LANE] = 0;
+        }
+        return 0;
     }
 
     char buf[64];
@@ -352,11 +438,20 @@ static int write_vmlane(const unsigned int lanes[8])
         unlink(VMLANE_TMP);
         return -1;
     }
+    g_tmp_dirty[TMP_LANE] = 1;
     return 0;
 }
 
 static void clear_vmnextsplim(void)
 {
+    g_ipc.flags &= (uint8_t)(~VMHUD_IPC_FLAG_NEXT);
+    g_ipc.next_id = 0u;
+    g_ipc.next_limit = 0u;
+    g_ipc.next_dist_m = 0u;
+    (void)push_ipc_snapshot();
+    if (!g_tmp_dirty[TMP_NEXT])
+        return;
+    g_tmp_dirty[TMP_NEXT] = 0;
     unlink(VMNEXTSPLIM_PATH);
     unlink(VMNEXTSPLIM_TMP);
 }
@@ -365,6 +460,19 @@ static int write_vmnextsplim(unsigned long alert_id, int limit, unsigned long di
 {
     if (alert_id == 0 || limit < 5 || limit > 200 || dist_m > 999000UL)
         return -1;
+
+    g_ipc.flags |= VMHUD_IPC_FLAG_NEXT;
+    g_ipc.next_id = (uint32_t)alert_id;
+    g_ipc.next_limit = (uint8_t)limit;
+    g_ipc.next_dist_m = (uint32_t)dist_m;
+    if (push_ipc_snapshot()) {
+        if (g_tmp_dirty[TMP_NEXT]) {
+            unlink(VMNEXTSPLIM_PATH);
+            unlink(VMNEXTSPLIM_TMP);
+            g_tmp_dirty[TMP_NEXT] = 0;
+        }
+        return 0;
+    }
 
     char buf[80];
     int blen = snprintf(buf, sizeof(buf), "%lu %d %lu %ld\n",
@@ -389,6 +497,7 @@ static int write_vmnextsplim(unsigned long alert_id, int limit, unsigned long di
         unlink(VMNEXTSPLIM_TMP);
         return -1;
     }
+    g_tmp_dirty[TMP_NEXT] = 1;
     return 0;
 }
 
@@ -396,6 +505,19 @@ static int write_vmnav(int icon, unsigned long dist_m, const char *road)
 {
     if (icon < 1 || icon > 60 || dist_m > 999000UL)
         return -1;
+
+    g_ipc.flags |= VMHUD_IPC_FLAG_NAV;
+    g_ipc.nav_icon = (uint8_t)icon;
+    g_ipc.nav_dist_m = (uint32_t)dist_m;
+    vmhud_ipc_set_road(&g_ipc, road);
+    if (push_ipc_snapshot()) {
+        if (g_tmp_dirty[TMP_NAV]) {
+            unlink(VMNAV_PATH);
+            unlink(VMNAV_TMP);
+            g_tmp_dirty[TMP_NAV] = 0;
+        }
+        return 0;
+    }
 
     char buf[VMNAV_ROAD_MAX + 64];
     int blen;
@@ -427,6 +549,7 @@ static int write_vmnav(int icon, unsigned long dist_m, const char *road)
         unlink(VMNAV_TMP);
         return -1;
     }
+    g_tmp_dirty[TMP_NAV] = 1;
     return 0;
 }
 
@@ -1250,11 +1373,15 @@ int main(int argc, char **argv)
         return 1;
 
     init_hud_wake_socket();
+    vmhud_ipc_init(&g_ipc);
 
+    // Ensure stale fallback files from a prior crash are cleaned up.
+    for (int i = 0; i < 5; i++) g_tmp_dirty[i] = 1;
     clear_splim_over();
     clear_vmnav();
     clear_vmlane();
     clear_vmnextsplim();
+    g_tmp_dirty[TMP_SPLIM] = 0;
     // Auto-reset debug state and serial log on boot/daemon startup.
     unlink(DEBUG_FLAG_PATH);
     unlink(DEBUG_FLAG_TMP);
