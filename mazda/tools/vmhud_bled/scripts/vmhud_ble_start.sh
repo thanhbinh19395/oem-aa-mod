@@ -23,21 +23,25 @@ while [ -f "$base/enable-auto" ]; do
         *) exit 1 ;;
     esac
 
+    shim=$(cat "$state/shim.json" 2>/dev/null)
+    bds_ok=0
+    le_ok=0
+    case "$shim" in
+        *'"bds_ready":1'*) bds_ok=1 ;;
+    esac
+    case "$shim" in
+        *'"le_ready":1'*) le_ok=1 ;;
+    esac
+
     if [ "$strikes_cleared" -eq 0 ] &&
        [ -e /tmp/bds_ready_flag ] &&
-       grep -q '"bds_ready":1' "$state/shim.json" 2>/dev/null; then
-        if printf '0\n' > "$base/boot_strikes.tmp" 2>/dev/null &&
-           mv -f "$base/boot_strikes.tmp" "$base/boot_strikes" 2>/dev/null; then
-            sync
-        else
-            rm -f "$base/boot_strikes.tmp" 2>/dev/null
+       [ "$bds_ok" -eq 1 ]; then
+        if "$base/vmhud_bled" --boot-strike "$base/boot_strikes" clear >/dev/null 2>&1; then
+            strikes_cleared=1
         fi
-        strikes_cleared=1
     fi
 
-    if [ -c "$state/ttyLE" ] &&
-       grep -q '"bds_ready":1' "$state/shim.json" 2>/dev/null &&
-       grep -q '"le_ready":1' "$state/shim.json" 2>/dev/null; then
+    if [ -c "$state/ttyLE" ] && [ "$bds_ok" -eq 1 ] && [ "$le_ok" -eq 1 ]; then
         if [ -f /tmp/vmhud_bled_daemon.log ]; then
             mv -f /tmp/vmhud_bled_daemon.log /tmp/vmhud_bled_daemon.prev.log
         fi

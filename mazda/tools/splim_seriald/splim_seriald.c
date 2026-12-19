@@ -1315,9 +1315,8 @@ int main(int argc, char **argv)
             fprintf(stderr, LOG_TAG "poll: %s — reopening\n", strerror(errno));
             close(fd);
             fd = -1;
-            log_tx_abort();
-    close_serial_log();
-    reset_ephemeral_files(&st);
+            close_serial_log();
+            reset_ephemeral_files(&st);
             sleep(1);
             continue;
         }
@@ -1350,9 +1349,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, LOG_TAG "read error (%s) — reopening\n", strerror(errno));
                 close(fd);
                 fd = -1;
-                log_tx_abort();
-    close_serial_log();
-    reset_ephemeral_files(&st);
+                close_serial_log();
+                reset_ephemeral_files(&st);
                 sleep(1);
                 continue;
             }
@@ -1360,9 +1358,8 @@ int main(int argc, char **argv)
                 fprintf(stderr, LOG_TAG "port lost (hangup) — reopening\n");
                 close(fd);
                 fd = -1;
-                log_tx_abort();
-    close_serial_log();
-    reset_ephemeral_files(&st);
+                close_serial_log();
+                reset_ephemeral_files(&st);
                 sleep(1);
                 continue;
             }
@@ -1375,15 +1372,13 @@ int main(int argc, char **argv)
                     (unsigned)pfd.revents);
             close(fd);
             fd = -1;
-            log_tx_abort();
-    close_serial_log();
-    reset_ephemeral_files(&st);
+            close_serial_log();
+            reset_ephemeral_files(&st);
             sleep(1);
             continue;
         }
     }
 
-    log_tx_abort();
     close_serial_log();
     reset_ephemeral_files(&st);
     if (fd >= 0)

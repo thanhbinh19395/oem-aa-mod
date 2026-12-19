@@ -171,7 +171,8 @@ splim_seriald: $(SPLIM_SERIAL_BIN)
 $(SPLIM_SERIAL_BIN): $(SPLIM_SERIAL_SRC)
 	@mkdir -p $(@D)
 	$(CC) --sysroot=$(SYSROOT) -march=armv7-a -mtune=cortex-a9 -mfpu=neon \
-	      -O2 -std=gnu11 -Wall -Wextra -s -o $@ $<
+	      -O2 -DNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections \
+	      -std=gnu11 -Wall -Wextra -s -o $@ $<
 
 # --- vmhud_bled: On-CMU BLE GATT bridge (tpmsbt ttyLE → /tmp/splim & FFF8) ---
 VMHUD_BLED_SRC     := tools/vmhud_bled/vmhud_bled.cpp
@@ -190,7 +191,8 @@ vmhud_bled: $(VMHUD_BLED_BIN)
 $(VMHUD_BLED_BIN): $(VMHUD_BLED_SRC) $(VMHUD_BLED_HDRS)
 	@mkdir -p $(@D)
 	$(CXX) -std=c++11 --sysroot=$(SYSROOT) -march=armv7-a -mtune=cortex-a9 -mfpu=neon \
-	       -Os -Wall -Wextra -s -I../firmware/vmhud-esp32-s3/lib/vmhud $< -o $@ -lrt
+	       -Os -DNDEBUG -ffunction-sections -fdata-sections -Wl,--gc-sections \
+	       -Wall -Wextra -s -I../firmware/vmhud-esp32-s3/lib/vmhud $< -o $@
 
 # --- USB installer package -------------------------------------------------
 # `make installer` stages a self-contained, ready-to-copy USB payload with

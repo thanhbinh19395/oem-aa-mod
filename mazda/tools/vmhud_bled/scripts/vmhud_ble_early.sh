@@ -22,54 +22,45 @@ skip() {
     exit 0
 }
 
-# Anti-bootloop deadman switch: allow at most 2 consecutive unconfirmed boots.
-strikes=0
-if [ -r "$base/boot_strikes" ]; then
-    raw_strikes=$(cat "$base/boot_strikes" 2>/dev/null)
-    case "$raw_strikes" in
-        ''|*[!0-9]*) strikes=0 ;;
-        *) strikes=$raw_strikes ;;
-    esac
-fi
-if [ "$strikes" -ge 2 ]; then
-    skip "boot_strikes=$strikes >= 2 (auto-disabled to prevent bootloop)"
-fi
-next_strikes=$((strikes + 1))
-if printf '%s\n' "$next_strikes" > "$base/boot_strikes.tmp" 2>/dev/null &&
-   mv -f "$base/boot_strikes.tmp" "$base/boot_strikes" 2>/dev/null; then
-    sync
-else
-    rm -f "$base/boot_strikes.tmp" 2>/dev/null
-    skip "cannot persist boot_strikes guard"
-fi
-
 [ -x "$base/tpmsbt" ] || skip "missing executable $base/tpmsbt"
 [ -x "$base/vmhud_bled" ] || skip "missing executable $base/vmhud_bled"
 [ -c "$physical" ] || skip "radio UART missing"
 [ ! -e /tmp/bds_ready_flag ] || skip "bds already initialized"
 
-for exe in /proc/[0-9]*/exe; do
-    target=$(readlink "$exe" 2>/dev/null) || continue
-    case "$target" in
-        /jci/bds/bds|/jci/bds/bds.real|*/tpmsbt)
-            skip "existing Bluetooth owner: $target" ;;
-    esac
-done
+# Anti-bootloop deadman switch: allow at most 2 consecutive unconfirmed boots.
+# Uses vmhud_bled --boot-strike for surgical fsync instead of system-wide sync.
+next_strikes=$("$base/vmhud_bled" --boot-strike "$base/boot_strikes" inc)
+strike_rc=$?
+if [ "$strike_rc" -eq 2 ]; then
+    skip "boot_strikes >= 2 (auto-disabled to prevent bootloop)"
+elif [ "$strike_rc" -ne 0 ]; then
+    skip "cannot persist boot_strikes guard"
+fi
+
+if pidof bds bds.real tpmsbt >/dev/null 2>&1; then
+    skip "existing Bluetooth owner"
+fi
 
 if awk -v path="$config" '$2 == path || $2 == "/jci/bds" {mounted=1} END {exit !mounted}' /proc/mounts; then
     skip "another Bluetooth configuration is already mounted"
 fi
 [ ! -e /tmp/BdsConfiguration.xml ] || skip "another temporary BDS configuration is active"
 
-grep -q 'transportType="UART"' "$config" || skip "non-UART configuration"
-grep -q 'initialBaudRate="115200"' "$config" || skip "unexpected initial baud"
-grep -q "serPort=\"$physical\"" "$config" || skip "unexpected serPort"
-grep -q "phyport=\"$physical\"" "$config" || skip "unexpected phyport"
-
-sed -e "s@serPort=\"$physical\"@serPort=\"$run/ttyBDS\"@" \
-    -e "s@phyport=\"$physical\"@phyport=\"$run/ttyBDS\"@" \
-    "$config" >"$run/BdsConfiguration.xml" || skip "could not copy Bluetooth configuration"
-grep -q "serPort=\"$run/ttyBDS\"" "$run/BdsConfiguration.xml" || skip "cannot verify RAM config"
+if ! awk -v phys="$physical" -v dst="$run/ttyBDS" '
+    {
+        if (index($0, "transportType=\"UART\"")) has_uart = 1
+        if (index($0, "initialBaudRate=\"115200\"")) has_baud = 1
+        if (gsub("serPort=\"" phys "\"", "serPort=\"" dst "\"")) has_ser = 1
+        if (gsub("phyport=\"" phys "\"", "phyport=\"" dst "\"")) has_phy = 1
+        print
+    }
+    END {
+        if (!has_uart || !has_baud || !has_ser || !has_phy) exit 1
+    }
+' "$config" >"$run/BdsConfiguration.xml"; then
+    rm -f "$run/BdsConfiguration.xml"
+    skip "unexpected BDS configuration"
+fi
 
 # Stock bds may run as cmu; expose only the RAM config and PTY.
 chmod 755 "$run" && chmod 644 "$run/BdsConfiguration.xml" || skip "cannot set BDS access"

@@ -784,6 +784,80 @@ void testH50LaneGuidanceEndToEnd() {
   printf("  [PASS] testH50LaneGuidanceEndToEnd\n");
 }
 
+void testBootStrikeHelper() {
+  char path[128];
+  snprintf(path, sizeof(path), "/tmp/vmhud_boot_strike_test_%d", static_cast<int>(getpid()));
+  unlink(path);
+
+  char prog[] = "vmhud_bled";
+  char cmd[] = "--boot-strike";
+  char opInc[] = "inc";
+  char opClr[] = "clear";
+  char *argvInc[] = {prog, cmd, path, opInc};
+  char *argvClr[] = {prog, cmd, path, opClr};
+
+  assert(vmhud_ble::runBootStrike(4, argvInc) == 0);  // 0 -> 1
+  assert(vmhud_ble::runBootStrike(4, argvInc) == 0);  // 1 -> 2
+  assert(vmhud_ble::runBootStrike(4, argvInc) == 2);  // >= 2 -> skip
+
+  FILE *f = fopen(path, "r");
+  assert(f != nullptr);
+  int val = -1;
+  assert(fscanf(f, "%d", &val) == 1 && val == 2);
+  fclose(f);
+
+  assert(vmhud_ble::runBootStrike(4, argvClr) == 0);  // -> 0
+  f = fopen(path, "r");
+  assert(f != nullptr);
+  val = -1;
+  assert(fscanf(f, "%d", &val) == 1 && val == 0);
+  fclose(f);
+
+  unlink(path);
+  printf("  [PASS] testBootStrikeHelper\n");
+}
+
+void testHciFeedRxBytesBackToBack() {
+  vmhud_ble::HciLeTransport hci;
+  struct RxCap {
+    int connects = 0;
+    uint16_t handle = 0;
+    std::vector<std::vector<uint8_t>> att;
+  } cap;
+
+  vmhud_ble::HciCallbacks cb;
+  cb.ctx = &cap;
+  cb.onConnect = [](void *ctx, uint16_t handle) {
+    auto *c = static_cast<RxCap *>(ctx);
+    c->connects++;
+    c->handle = handle;
+  };
+  cb.onAttPdu = [](void *ctx, const uint8_t *pdu, size_t len) {
+    auto *c = static_cast<RxCap *>(ctx);
+    c->att.emplace_back(pdu, pdu + len);
+  };
+  hci.setCallbacks(cb);
+
+  // Back-to-back H4 LE Connection Complete event + full ACL Exchange MTU Req
+  // + fragmented ACL packet in one buffer (exercises block-copy path).
+  const uint8_t stream[] = {
+      // LE Meta Event: Connection Complete (handle=0x0041)
+      0x04, 0x3E, 0x05, 0x01, 0x00, 0x41, 0x00, 0x00,
+      // Complete ACL (PB=0x02, handle=0x0041, dlen=7): L2CAP len=3, cid=0x0004, MTU req=247
+      0x02, 0x41, 0x20, 0x07, 0x00, 0x03, 0x00, 0x04, 0x00, 0x02, 0xF7, 0x00,
+      // Fragment 1 (PB=0x02, handle=0x0041, dlen=5): L2CAP len=3, cid=0x0004, op=0x0A
+      0x02, 0x41, 0x20, 0x05, 0x00, 0x03, 0x00, 0x04, 0x00, 0x0A,
+      // Fragment 2 (PB=0x01, handle=0x0041, dlen=2): handle=0x0015
+      0x02, 0x41, 0x10, 0x02, 0x00, 0x15, 0x00,
+  };
+  hci.feedRxBytes(stream, sizeof(stream));
+  assert(cap.connects == 1 && cap.handle == 0x0041);
+  assert(cap.att.size() == 2u);
+  assert(cap.att[0].size() == 3u && cap.att[0][0] == 0x02 && cap.att[0][1] == 0xF7);
+  assert(cap.att[1].size() == 3u && cap.att[1][0] == 0x0A && cap.att[1][1] == 0x15);
+  printf("  [PASS] testHciFeedRxBytesBackToBack\n");
+}
+
 }  // namespace
 
 int main() {
@@ -794,6 +868,8 @@ int main() {
   testHciAclReassembly();
   testDeflateRawAndCompressedLogTransfer();
   testH50LaneGuidanceEndToEnd();
+  testBootStrikeHelper();
+  testHciFeedRxBytesBackToBack();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

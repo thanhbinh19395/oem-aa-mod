@@ -316,8 +316,6 @@ void cbSetDebugMode(void *, int enabled) {
 void cbDisconnectAcl(void *ctx) {
   auto *d = static_cast<DaemonCtx *>(ctx);
   if (d && d->hci && d->hci->isConnected()) {
-    fprintf(stderr, "[VMHUD-BLE] LOCAL DISCONNECT handle=0x%03x\n", d->hci->connHandle());
-    fflush(stderr);
     bledLogf(0, "disconnecting ACL handle=0x%03x", d->hci->connHandle());
     (void)d->hci->disconnect(0x13);
   }
@@ -365,8 +363,7 @@ void cbH50Write(void *ctx, const uint8_t *data, size_t len) {
 
 void cbH50Sub(void *ctx, uint16_t cccd) {
   auto *d = static_cast<DaemonCtx *>(ctx);
-  fprintf(stderr, "[VMHUD-BLE] H50 SUB cccd=0x%04x\n", cccd);
-  fflush(stderr);
+  bledLogf(0, "H50 SUB cccd=0x%04x", cccd);
   if (d && d->engine) d->engine->onH50SubChange(cccd, vmhud_ble::monotonicMs());
 }
 
@@ -377,8 +374,7 @@ void cbCphCtrl(void *ctx, const uint8_t *data, size_t len) {
 
 void cbCphSub(void *ctx, uint16_t cccd) {
   auto *d = static_cast<DaemonCtx *>(ctx);
-  fprintf(stderr, "[VMHUD-BLE] CPH SUB cccd=0x%04x\n", cccd);
-  fflush(stderr);
+  bledLogf(0, "CPH SUB cccd=0x%04x", cccd);
   if (d && d->engine) d->engine->onCphSubChange(cccd, vmhud_ble::monotonicMs());
 }
 
@@ -389,8 +385,6 @@ void cbCphLogSub(void *ctx, uint16_t cccd) {
 
 void cbHciConnect(void *ctx, uint16_t handle) {
   auto *d = static_cast<DaemonCtx *>(ctx);
-  fprintf(stderr, "[VMHUD-BLE] CONNECTED handle=0x%03x\n", handle);
-  fflush(stderr);
   bledLogf(0, "CONNECTED handle=0x%03x", handle);
   if (d && d->gatt) d->gatt->resetConnectionState();
   if (d && d->engine) d->engine->onBleConnect(vmhud_ble::monotonicMs());
@@ -398,8 +392,6 @@ void cbHciConnect(void *ctx, uint16_t handle) {
 
 void cbHciDisconnect(void *ctx, uint16_t handle, uint8_t reason) {
   auto *d = static_cast<DaemonCtx *>(ctx);
-  fprintf(stderr, "[VMHUD-BLE] DISCONNECTED handle=0x%03x reason=0x%02x\n", handle, reason);
-  fflush(stderr);
   bledLogf(0, "DISCONNECTED handle=0x%03x reason=0x%02x", handle, reason);
   if (d && d->gatt) d->gatt->resetConnectionState();
   if (d && d->engine) d->engine->onBleDisconnect(vmhud_ble::monotonicMs());
@@ -422,8 +414,7 @@ void cbHciAttPdu(void *ctx, const uint8_t *pdu, size_t len) {
   if (d && d->gatt) {
     d->gatt->handleAttPdu(pdu, len);
     if (len >= 3u && pdu[0] == vmhud_ble::kAttExchangeMtuReq) {
-      fprintf(stderr, "[VMHUD-BLE] ATT MTU=%u\n", d->gatt->mtu());
-      fflush(stderr);
+      bledLogf(0, "ATT MTU=%u", d->gatt->mtu());
     }
   }
 }
@@ -433,6 +424,9 @@ void cbHciAttPdu(void *ctx, const uint8_t *pdu, size_t len) {
 int main(int argc, char **argv) {
   if (argc >= 2 && strcmp(argv[1], "--start-mux") == 0) {
     return vmhud_ble::runStartMux(argc, argv);
+  }
+  if (argc >= 2 && strcmp(argv[1], "--boot-strike") == 0) {
+    return vmhud_ble::runBootStrike(argc, argv);
   }
 
   signal(SIGPIPE, SIG_IGN);

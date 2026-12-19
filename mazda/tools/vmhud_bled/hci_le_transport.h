@@ -19,6 +19,9 @@
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 #include "ble_gatt_server.h"
 
@@ -42,9 +45,99 @@ static constexpr uint16_t kL2capCidSmp = 0x0006;
 
 inline uint64_t monotonicMs() {
   struct timespec ts {};
+#ifdef __linux__
+  if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) == 0) {
+    return static_cast<uint64_t>(ts.tv_sec) * 1000ull +
+           static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+  }
+#endif
   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
   return static_cast<uint64_t>(ts.tv_sec) * 1000ull +
          static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+}
+
+inline int runBootStrike(int argc, char **argv) {
+  if (argc < 4 || !argv[2] || !argv[2][0] || !argv[3]) {
+    fprintf(stderr, "Usage: %s --boot-strike <path> <inc|clear>\n", argv[0]);
+    return 1;
+  }
+  const char *path = argv[2];
+  const char *op = argv[3];
+  int nextVal = 0;
+
+  if (strcmp(op, "inc") == 0) {
+    int cur = 0;
+    int rfd = open(path, O_RDONLY | O_CLOEXEC);
+    if (rfd >= 0) {
+      char buf[32];
+      ssize_t n = read(rfd, buf, sizeof(buf) - 1u);
+      close(rfd);
+      if (n > 0) {
+        buf[n] = '\0';
+        char *end = nullptr;
+        long v = strtol(buf, &end, 10);
+        if (end != buf && v >= 0 && v < 1000) {
+          cur = static_cast<int>(v);
+        }
+      }
+    }
+    if (cur >= 2) {
+      printf("SKIP %d\n", cur);
+      return 2;
+    }
+    nextVal = cur + 1;
+  } else if (strcmp(op, "clear") == 0) {
+    nextVal = 0;
+  } else {
+    fprintf(stderr, "Unknown --boot-strike op: %s\n", op);
+    return 1;
+  }
+
+  char tmpPath[512];
+  int tn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
+  if (tn <= 0 || static_cast<size_t>(tn) >= sizeof(tmpPath)) {
+    return 1;
+  }
+
+  char outBuf[16];
+  int on = snprintf(outBuf, sizeof(outBuf), "%d\n", nextVal);
+  if (on <= 0 || static_cast<size_t>(on) >= sizeof(outBuf)) {
+    return 1;
+  }
+
+  int wfd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (wfd < 0) return 1;
+  ssize_t wn = write(wfd, outBuf, static_cast<size_t>(on));
+  int fsRc = fsync(wfd);
+  int clRc = close(wfd);
+  if (wn != static_cast<ssize_t>(on) || fsRc != 0 || clRc != 0) {
+    unlink(tmpPath);
+    return 1;
+  }
+  if (rename(tmpPath, path) != 0) {
+    unlink(tmpPath);
+    return 1;
+  }
+
+  // Surgical directory fsync instead of system-wide sync().
+  char dirPath[512];
+  const char *slash = strrchr(path, '/');
+  if (slash) {
+    size_t dlen = (slash == path) ? 1u : static_cast<size_t>(slash - path);
+    if (dlen >= sizeof(dirPath)) dlen = sizeof(dirPath) - 1u;
+    memcpy(dirPath, path, dlen);
+    dirPath[dlen] = '\0';
+  } else {
+    strcpy(dirPath, ".");
+  }
+  int dfd = open(dirPath, O_RDONLY | O_CLOEXEC);
+  if (dfd >= 0) {
+    (void)fsync(dfd);
+    close(dfd);
+  }
+
+  printf("%d\n", nextVal);
+  return 0;
 }
 
 inline int parsePtsIndex(const char *path) {
@@ -227,8 +320,45 @@ class HciLeTransport {
   // Feed incoming H4 bytes directly (also usable in host unit tests).
   void feedRxBytes(const uint8_t *data, size_t len) {
     if (!data || len == 0) return;
-    for (size_t i = 0; i < len; ++i) {
-      feedRxByte(data[i]);
+    size_t off = 0;
+    while (off < len) {
+      if (h4State_ == 0) {
+        feedRxByte(data[off++]);
+        continue;
+      }
+      if (h4Pos_ >= sizeof(h4Buf_)) {
+        h4State_ = 0;
+        continue;
+      }
+      const size_t avail = len - off;
+      const size_t need = (h4Need_ > h4Pos_) ? (h4Need_ - h4Pos_) : 0u;
+      if (need == 0u || h4Pos_ + need > sizeof(h4Buf_)) {
+        h4State_ = 0;
+        continue;
+      }
+      const size_t take = (avail < need) ? avail : need;
+      memcpy(h4Buf_ + h4Pos_, data + off, take);
+      h4Pos_ += take;
+      off += take;
+
+      if (h4State_ == 1 && h4Pos_ == h4Need_) {
+        size_t plen = (h4Type_ == kH4Event)
+                          ? h4Buf_[1]
+                          : (static_cast<size_t>(h4Buf_[2]) |
+                             (static_cast<size_t>(h4Buf_[3]) << 8));
+        if (h4Pos_ + plen > sizeof(h4Buf_)) {
+          h4State_ = 0;
+        } else if (plen == 0) {
+          dispatchH4Packet();
+          h4State_ = 0;
+        } else {
+          h4Need_ = h4Pos_ + plen;
+          h4State_ = 2;
+        }
+      } else if (h4State_ == 2 && h4Pos_ == h4Need_) {
+        dispatchH4Packet();
+        h4State_ = 0;
+      }
     }
   }
 

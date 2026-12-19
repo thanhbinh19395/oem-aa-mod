@@ -982,11 +982,19 @@ void *sender_main(void *)
     }
 
     // [VIETMAP-BLE] When carplay_speed_limit OR carplay_vietmap_nav is enabled,
-    // auto-launch splim_seriald (ESP32 CDC "SPLIM" → /tmp/splim, "NAV" → /tmp/vmnav).
-    // Clear LD_PRELOAD/LD_LIBRARY_PATH so the child daemon never maps libpatch-blmjcicarplay.so.
+    // auto-launch splim_seriald (ESP32 CDC "SPLIM" → /tmp/splim, "NAV" → /tmp/vmnav)
+    // unless on-CMU BLE (vmhud_bled) is enabled. Clear LD_PRELOAD/LD_LIBRARY_PATH so
+    // the child daemon never maps libpatch-blmjcicarplay.so.
     if (libpatch_config::carplay_speed_limit() || libpatch_config::carplay_vietmap_nav()) {
-        (void)system("LD_PRELOAD= LD_LIBRARY_PATH= pgrep splim_seriald >/dev/null 2>&1 || "
-                     "LD_PRELOAD= LD_LIBRARY_PATH= setsid sh /data_persist/splim_seriald_start.sh >/dev/null 2>&1 &");
+        const bool on_cmu_ble =
+            (::access("/data_persist/vmhud-ble/enable-auto", F_OK) == 0) ||
+            (::access("/tmp/vmhud-ble/waa-coexist.ready", F_OK) == 0);
+        if (on_cmu_ble) {
+            LOGD("hud sender: on-CMU BLE active — skipping splim_seriald auto-launch");
+        } else {
+            (void)system("LD_PRELOAD= LD_LIBRARY_PATH= pgrep splim_seriald >/dev/null 2>&1 || "
+                         "LD_PRELOAD= LD_LIBRARY_PATH= setsid sh /data_persist/splim_seriald_start.sh >/dev/null 2>&1 &");
+        }
     }
 
     NaviSnapshot prev = {};
