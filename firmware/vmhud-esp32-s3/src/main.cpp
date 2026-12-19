@@ -147,6 +147,19 @@ static uint32_t g_lastEmitNavDist = 0xFFFFFFFFu;
 static char     g_lastEmitNavRoad[kMaxRoadBytes + 1] = {0};
 static uint32_t g_lastNavEmitMs   = 0;
 
+// H50 lane guidance handoff (BLE task -> loop() task).
+static std::mutex g_laneMutex;
+static vmhud::H50LaneInfo g_pendingLane;
+static std::atomic<bool>  g_laneDirty{false};
+static std::atomic<bool>  g_laneOffReq{false};
+
+// loop()-owned active lane state & dedup.
+static bool     g_laneActive        = false;
+static uint8_t  g_laneOem[8]        = {0};
+static uint8_t  g_lastEmitLane[8]   = {0};
+static bool     g_lastLaneEmitted   = false;
+static uint32_t g_lastLaneEmitMs    = 0;
+
 // Telemetry counters & CMU serial link state.
 static std::atomic<uint32_t> g_camPktCount{0};
 static std::atomic<uint32_t> g_navPktCount{0};
@@ -294,6 +307,32 @@ static void emitNavOff() {
   g_lastEmitNavRoad[0] = '\0';
   g_lastNavEmitMs = millis();
   serialWriteLine(kNavOff, sizeof(kNavOff) - 1);
+}
+
+static void emitLane(const uint8_t lanes[8]) {
+  if (!lanes) return;
+  for (int i = 0; i < 8; ++i) {
+    if (lanes[i] > 70u) return;
+  }
+  char buf[64];
+  int n = snprintf(buf, sizeof(buf), "LANE %u %u %u %u %u %u %u %u\n",
+                   (unsigned)lanes[0], (unsigned)lanes[1],
+                   (unsigned)lanes[2], (unsigned)lanes[3],
+                   (unsigned)lanes[4], (unsigned)lanes[5],
+                   (unsigned)lanes[6], (unsigned)lanes[7]);
+  if (n <= 0 || (size_t)n >= sizeof(buf)) return;
+  memcpy(g_lastEmitLane, lanes, sizeof(g_lastEmitLane));
+  g_lastLaneEmitted = true;
+  g_lastLaneEmitMs = millis();
+  serialWriteLine(buf, (size_t)n);
+}
+
+static void emitLaneOff() {
+  static const char kLaneOff[] = "LANE OFF\n";
+  memset(g_lastEmitLane, 0, sizeof(g_lastEmitLane));
+  g_lastLaneEmitted = false;
+  g_lastLaneEmitMs = millis();
+  serialWriteLine(kLaneOff, sizeof(kLaneOff) - 1);
 }
 
 static void emitSplim(uint8_t limit) {
@@ -481,6 +520,31 @@ static void onH50Frame(const vmhud::H50Frame &frame) {
     return;
   }
 
+  if (frame.command == vmhud::kH50CmdLaneInfo) {
+    uint8_t activeIcon = 0;
+    {
+      std::lock_guard<std::mutex> guard(g_navMutex);
+      if (g_pendingNav.active) {
+        activeIcon = g_pendingNav.directIcon;
+      }
+    }
+    vmhud::H50LaneInfo info;
+    if (vmhud::h50ParseLaneInfo(frame, info, activeIcon)) {
+      {
+        std::lock_guard<std::mutex> guard(g_laneMutex);
+        g_pendingLane = info;
+      }
+      g_laneDirty.store(true, std::memory_order_release);
+      debugLogf("[H50] LANE active=%d n=%u oem=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+                info.active ? 1 : 0, (unsigned)info.count,
+                (unsigned)info.oemLanes[0], (unsigned)info.oemLanes[1],
+                (unsigned)info.oemLanes[2], (unsigned)info.oemLanes[3],
+                (unsigned)info.oemLanes[4], (unsigned)info.oemLanes[5],
+                (unsigned)info.oemLanes[6], (unsigned)info.oemLanes[7]);
+    }
+    return;
+  }
+
   if (frame.command == vmhud::kH50CmdDirectionInfo) {
     vmhud::H50DirectionInfo dir;
     if (vmhud::h50ParseDirectionInfo(frame, dir)) {
@@ -492,7 +556,12 @@ static void onH50Frame(const vmhud::H50Frame &frame) {
           g_pendingNav.directIcon = 0;
           g_pendingNav.road[0] = '\0';
         }
+        {
+          std::lock_guard<std::mutex> guard(g_laneMutex);
+          g_pendingLane = vmhud::H50LaneInfo{};
+        }
         g_navDirty.store(true, std::memory_order_release);
+        g_laneDirty.store(true, std::memory_order_release);
       } else {
         {
           std::lock_guard<std::mutex> guard(g_navMutex);
@@ -500,6 +569,13 @@ static void onH50Frame(const vmhud::H50Frame &frame) {
           g_pendingNav.directIcon = dir.mazdaIcon;
           g_pendingNav.distance = dir.distanceM;
           sanitizeRoadUtf8(dir.roadName, dir.roadNameLen, g_pendingNav.road, sizeof(g_pendingNav.road));
+        }
+        {
+          std::lock_guard<std::mutex> guard(g_laneMutex);
+          if (g_pendingLane.active && g_pendingLane.count > 0u) {
+            vmhud::h50RecomputeOemLanes(g_pendingLane, dir.mazdaIcon);
+            g_laneDirty.store(true, std::memory_order_release);
+          }
         }
         g_navDirty.store(true, std::memory_order_release);
       }
@@ -575,6 +651,12 @@ static void resetVietMapSessionState() {
   }
   g_navDirty.store(false, std::memory_order_release);
   g_navOffReq.store(true, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> guard(g_laneMutex);
+    g_pendingLane = vmhud::H50LaneInfo{};
+  }
+  g_laneDirty.store(false, std::memory_order_release);
+  g_laneOffReq.store(true, std::memory_order_release);
   g_cphForceNotify.store(true, std::memory_order_release);
   g_displayDirty.store(true, std::memory_order_relaxed);
 }
@@ -1068,6 +1150,40 @@ void loop() {
     emitNav(g_navIcon, g_navDist, g_navRoad);
   }
 
+  // Lane guidance emission to Mazda CMU.
+  if (g_laneOffReq.exchange(false, std::memory_order_acquire)) {
+    if (g_laneActive || g_lastLaneEmitted) {
+      g_laneActive = false;
+      memset(g_laneOem, 0, sizeof(g_laneOem));
+      emitLaneOff();
+    }
+  }
+
+  if (g_laneDirty.exchange(false, std::memory_order_acquire)) {
+    vmhud::H50LaneInfo copy;
+    {
+      std::lock_guard<std::mutex> guard(g_laneMutex);
+      copy = g_pendingLane;
+    }
+    if (!copy.active || copy.count == 0u) {
+      if (g_laneActive || g_lastLaneEmitted) {
+        g_laneActive = false;
+        memset(g_laneOem, 0, sizeof(g_laneOem));
+        emitLaneOff();
+      }
+    } else {
+      g_laneActive = true;
+      memcpy(g_laneOem, copy.oemLanes, sizeof(g_laneOem));
+      if (!g_lastLaneEmitted || memcmp(g_laneOem, g_lastEmitLane, sizeof(g_lastEmitLane)) != 0) {
+        emitLane(g_laneOem);
+      }
+    }
+  }
+
+  if (g_laneActive && elapsedSince(now, g_lastLaneEmitMs) >= kNavKeepaliveMs) {
+    emitLane(g_laneOem);
+  }
+
   // SPLIM USB serial keepalive / probe emission to CMU.
   if (lim >= 5 && lim <= 200) {
     const bool forceEmit = g_splimForceEmit.exchange(false, std::memory_order_acquire);
@@ -1238,6 +1354,16 @@ void loop() {
         cphSt.activeSignDistM = upDist;
         cphSt.upcomingSign2Code = upSign2;
         cphSt.upcomingSign2DistM = (upSign2 != vmhud::kSignNone) ? upDist2 : 0;
+      }
+
+      if (g_laneActive) {
+        uint8_t n = 0;
+        for (uint8_t i = 0; i < 8u; ++i) {
+          if (g_laneOem[i] != 0u) {
+            cphSt.lanes[n++] = g_laneOem[i];
+          }
+        }
+        cphSt.laneCount = n;
       }
     }
 

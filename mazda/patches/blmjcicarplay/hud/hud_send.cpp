@@ -41,6 +41,7 @@
 #include "next_splim_policy.h"            // 10s "Tốc độ tiếp theo" alert + nav queue
 #include "../oem/libjcivbsnaviclient.h"   // OEM transport (libjcidbus + VBS_NAVI_*)
 #include "common/config.h"                // runtime libpatch.conf (carplay_* keys)
+#include "common/oem_lane_glyph.h"        // OEM lane code -> cluster glyph (Table A/B)
 #include "common/thread_util.h"           // preload_thread_create (256 KiB bounded stack)
 #include "common/translit.h"              // hud_translit::fold() — shared Latin street-name fold
 
@@ -224,6 +225,7 @@ struct NaviSnapshot {
     uint8_t  distance_unit;      // ALREADY mapped to Mazda enum
     int32_t  time_until;         // seconds — ETA to next maneuver
     uint32_t direct_icon;        // [VIETMAP-BLE] 0 = resolve via kTurnIcons/roundabout; 1..60 = direct MazdaIcon
+    uint8_t  lanes[8];           // [VIETMAP-BLE] OEM lane codes (0..70, 0 = hidden) left->right
 };
 
 NaviSnapshot            g_snapshot   = {};
@@ -414,6 +416,35 @@ static bool read_vmnav(NaviSnapshot &out)
     return true;
 }
 
+// [VIETMAP-BLE] Read VietMap Live H50 lane guidance written by vmhud_bled /
+// splim_seriald ("<c0> <c1> <c2> <c3> <c4> <c5> <c6> <c7> <ts>") in RAM tmpfs.
+// Returns true iff a fresh lane array with at least one non-zero lane is present.
+static bool read_vmlane(uint8_t out_lanes[8])
+{
+    if (!libpatch_config::carplay_vietmap_nav()) return false;
+
+    char buf[96];
+    if (read_tiny_file("/tmp/vmlane", buf, sizeof(buf)) <= 0) return false;
+    if (buf[0] < '0' || buf[0] > '9') return false;
+
+    unsigned int vals[8] = {};
+    long ts = 0;
+    if (std::sscanf(buf, "%u %u %u %u %u %u %u %u %ld",
+                    &vals[0], &vals[1], &vals[2], &vals[3],
+                    &vals[4], &vals[5], &vals[6], &vals[7], &ts) < 9) {
+        return false;
+    }
+    if (!is_ts_fresh(ts, 6)) return false;
+
+    bool any_nonzero = false;
+    for (int i = 0; i < 8; ++i) {
+        if (vals[i] > 70u) return false;
+        out_lanes[i] = static_cast<uint8_t>(vals[i]);
+        if (vals[i] != 0u) any_nonzero = true;
+    }
+    return any_nonzero;
+}
+
 // [VIETMAP-BLE] Read upcoming speed-limit alert written by splim_seriald
 // ("<id> <limit> <dist_m> <ts>") in RAM tmpfs (/tmp/vmnextsplim).
 static bool read_vmnextsplim(hud_next_splim::IncomingAlert &out)
@@ -500,6 +531,7 @@ struct HudLogState {
     uint16_t splim = 0;
     uint8_t  sync  = 0;
     char     road[sizeof(NaviSnapshot::road_name)] = {};
+    uint8_t  lanes[8] = {};
 };
 HudLogState g_last_logged_hud = {};
 
@@ -517,14 +549,24 @@ bool send_one(const NaviSnapshot &cur,
     // nothing (producers keep updating it regardless).
     if (g_hud_absent.load(std::memory_order_acquire)) return true;
 
-    // Any maneuver-field change (road, turn type/side/number, or direct icon) must still trigger
-    // a SEND so the Msg1 maneuver block (icon/distance) repaints. This is the SEND gate, NOT the re-page gate.
+    // Any maneuver-field change (road, turn type/side/number, direct icon, or lanes)
+    // must still trigger a SEND so Msg1/Msg2/SetRecommLaneReq stay in sync.
+    const bool lanes_changed =
+        (std::memcmp(cur.lanes, prev.lanes, sizeof(cur.lanes)) != 0);
+    bool has_lanes = false;
+    for (int i = 0; i < 8; ++i) {
+        if (cur.lanes[i] != 0u) {
+            has_lanes = true;
+            break;
+        }
+    }
     bool maneuver_changed = (std::strncmp(cur.road_name, prev.road_name,
                                           sizeof(cur.road_name)) != 0) ||
                             cur.direct_icon != prev.direct_icon ||
                             cur.turn_event  != prev.turn_event  ||
                             cur.turn_side   != prev.turn_side   ||
-                            cur.turn_number != prev.turn_number;
+                            cur.turn_number != prev.turn_number ||
+                            lanes_changed;
     // [2026-06-13 REAL-DRIVE REVERT of the BUILD-9 road-only sync gate] On a real drive the HUD
     // LAGGED: when the maneuver changed but the road name stayed the same/blank (consecutive turns,
     // road-less turns), the road-only sync_bit gate did NOT bump, so the cluster did NOT refresh and
@@ -649,7 +691,8 @@ bool send_one(const NaviSnapshot &cur,
             g_last_logged_hud.unit  != disp.distanceUnit ||
             g_last_logged_hud.splim != disp.displaySpeedLimit ||
             g_last_logged_hud.sync  != disp.text_ID3 ||
-            std::strncmp(g_last_logged_hud.road, road_buf, sizeof(g_last_logged_hud.road)) != 0;
+            std::strncmp(g_last_logged_hud.road, road_buf, sizeof(g_last_logged_hud.road)) != 0 ||
+            std::memcmp(g_last_logged_hud.lanes, cur.lanes, sizeof(g_last_logged_hud.lanes)) != 0;
 
         if (log_changed) {
             LOGV("hud_send: SetHUDDisplayMsgReq icon=%u dist=%u unit=%u splim=%u sync=%u",
@@ -677,6 +720,29 @@ bool send_one(const NaviSnapshot &cur,
             return false;
         }
 
+        if (lanes_changed || (force && has_lanes)) {
+            uint8_t wire[8];
+            for (int i = 0; i < 8; ++i) {
+                const uint8_t code = cur.lanes[i];
+                wire[i] = (code == OEM_LANE_NONE)
+                              ? kVbsLaneHidden
+                              : oem_lane_glyph(static_cast<OemLaneCode>(code), OEM_LANE_TABLE_A);
+            }
+            const uint8_t *lane_data  = wire;
+            const uint32_t lane_count = sizeof(wire);
+            int lrc = VBS_NAVI_SetRecommLaneReq(g_conn, &lane_data, &lane_count,
+                                                nullptr, nullptr);
+            if (log_changed || lrc != 0) {
+                LOGV("hud_send: SetRecommLaneReq sync=%u [%u %u %u %u %u %u %u %u] rc=%d",
+                     static_cast<unsigned>(sync_bit),
+                     wire[0], wire[1], wire[2], wire[3],
+                     wire[4], wire[5], wire[6], wire[7], lrc);
+            }
+            if (lrc != 0) {
+                LOGE("hud_send: SetRecommLaneReq failed rc=%d", lrc);
+            }
+        }
+
         if (log_changed) {
             g_last_logged_hud.valid = true;
             g_last_logged_hud.icon  = disp.nextManeuverInfo;
@@ -686,6 +752,7 @@ bool send_one(const NaviSnapshot &cur,
             g_last_logged_hud.sync  = disp.text_ID3;
             std::strncpy(g_last_logged_hud.road, road_buf, sizeof(g_last_logged_hud.road) - 1);
             g_last_logged_hud.road[sizeof(g_last_logged_hud.road) - 1] = '\0';
+            std::memcpy(g_last_logged_hud.lanes, cur.lanes, sizeof(g_last_logged_hud.lanes));
         }
     }
     return true;
@@ -716,8 +783,16 @@ bool send_clear(uint8_t &sync_bit)
     rc = VBS_NAVI_TMC_SetHUD_Display_Msg2(g_conn, &msg2, nullptr, nullptr, nullptr);
     if (rc != 0) { LOGE("hud_send: clear Msg2 failed rc=%d", rc); return false; }
 
+    static const uint8_t kClearLanes[8] = {
+        kVbsLaneHidden, kVbsLaneHidden, kVbsLaneHidden, kVbsLaneHidden,
+        kVbsLaneHidden, kVbsLaneHidden, kVbsLaneHidden, kVbsLaneHidden,
+    };
+    const uint8_t *lane_data  = kClearLanes;
+    const uint32_t lane_count = sizeof(kClearLanes);
+    (void)VBS_NAVI_SetRecommLaneReq(g_conn, &lane_data, &lane_count, nullptr, nullptr);
+
     g_last_logged_hud.valid = false;
-    LOGD("hud_send: HUD cleared (blank maneuver + street)");
+    LOGD("hud_send: HUD cleared (blank maneuver + street + lanes)");
     return true;
 }
 
@@ -767,6 +842,13 @@ void sender_teardown()
         int rc = VBS_NAVI_SetHUDDisplayMsgReq(g_conn, &clear, nullptr, nullptr, nullptr);
         if (rc != 0) LOGE("hud sender: clear-frame send failed rc=%d", rc);
         else         LOGD("hud sender: sent HUD clear frame");
+        static const uint8_t kClearLanes[8] = {
+            kVbsLaneHidden, kVbsLaneHidden, kVbsLaneHidden, kVbsLaneHidden,
+            kVbsLaneHidden, kVbsLaneHidden, kVbsLaneHidden, kVbsLaneHidden,
+        };
+        const uint8_t *lane_data  = kClearLanes;
+        const uint32_t lane_count = sizeof(kClearLanes);
+        (void)VBS_NAVI_SetRecommLaneReq(g_conn, &lane_data, &lane_count, nullptr, nullptr);
         usleep(50 * 1000);   // let the worker flush the clear before we stop it
     }
 
@@ -923,6 +1005,8 @@ void *sender_main(void *)
     hud_next_splim::IncomingAlert cached_inc_alert = {};
     bool         cached_has_vmnav = false;
     NaviSnapshot cached_vmnav = {};
+    bool         cached_has_vmlane = false;
+    uint8_t      cached_vmlane[8] = {};
     hud_next_splim::AlertController next_ctrl;
 
     // [NAV-END] Fresh bring-up: if no route is active (neither CarPlay iAP2 nor
@@ -969,6 +1053,8 @@ void *sender_main(void *)
             cached_has_inc = read_vmnextsplim(cached_inc_alert);
             cached_has_vmnav = (!g_have_guidance.load(std::memory_order_acquire) &&
                                 read_vmnav(cached_vmnav));
+            cached_has_vmlane = (!g_have_guidance.load(std::memory_order_acquire) &&
+                                 read_vmlane(cached_vmlane));
         }
 
         uint16_t splim = cached_splim;
@@ -994,6 +1080,8 @@ void *sender_main(void *)
             cached_over = false;
             cached_has_inc = false;
             cached_has_vmnav = false;
+            cached_has_vmlane = false;
+            std::memset(cached_vmlane, 0, sizeof(cached_vmlane));
             if (send_clear(sync_bit)) {
                 g_have_guidance.store(false, std::memory_order_relaxed);
                 prev           = {};
@@ -1072,6 +1160,13 @@ void *sender_main(void *)
                 if (read_vmnav(vmnav_snap)) {
                     cached_vmnav = vmnav_snap;
                     cached_has_vmnav = true;
+                    if (read_vmlane(cached_vmlane)) {
+                        cached_has_vmlane = true;
+                        std::memcpy(vmnav_snap.lanes, cached_vmlane, sizeof(vmnav_snap.lanes));
+                    } else {
+                        cached_has_vmlane = false;
+                        std::memset(cached_vmlane, 0, sizeof(cached_vmlane));
+                    }
                     if (over) {
                         apply_overspeed_snap(vmnav_snap);
                     }
@@ -1114,6 +1209,9 @@ void *sender_main(void *)
                 NaviSnapshot curSnap =
                     cp_guiding  ? snap :
                     using_vmnav ? cached_vmnav : kBlankSnap;
+                if (using_vmnav && cached_has_vmlane) {
+                    std::memcpy(curSnap.lanes, cached_vmlane, sizeof(curSnap.lanes));
+                }
                 if (over) {
                     apply_overspeed_snap(curSnap);
                 }
@@ -1126,6 +1224,7 @@ void *sender_main(void *)
                       (curSnap.direct_icon   != prev.direct_icon   ||
                        curSnap.distance_dec  != prev.distance_dec  ||
                        curSnap.distance_unit != prev.distance_unit ||
+                       std::memcmp(curSnap.lanes, prev.lanes, sizeof(prev.lanes)) != 0 ||
                        std::strncmp(curSnap.road_name, prev.road_name, sizeof(prev.road_name)) != 0)));
 
                 if (pending_restore && !cp_guiding && !using_vmnav) {

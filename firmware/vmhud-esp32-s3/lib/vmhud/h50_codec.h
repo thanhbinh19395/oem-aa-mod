@@ -81,6 +81,24 @@ enum H50StickyAlertType : uint8_t {
   kH50StickyNoParkingEven = 5,
 };
 
+enum H50LaneInfoType : uint8_t {
+  kH50LaneNone                  = 0,
+  kH50LaneLeft                  = 1,
+  kH50LaneLeftRight             = 2,
+  kH50LaneLeftUleft             = 3,
+  kH50LaneRight                 = 4,
+  kH50LaneStraight              = 5,
+  kH50LaneStraightLeft          = 6,
+  kH50LaneStraightLeftRight     = 7,
+  kH50LaneStraightLeftRightUleft= 8,
+  kH50LaneStraightLeftUleft     = 9,
+  kH50LaneStraightRight         = 10,
+  kH50LaneStraightRightUleft    = 11,
+  kH50LaneStraightUleft         = 12,
+  kH50LaneStraightUright        = 13,
+  kH50LaneUleft                 = 14,
+};
+
 enum H50ManeuverType : uint8_t {
   kH50ManeuverNone                 = 0,
   kH50ManeuverArrive               = 1,
@@ -166,6 +184,13 @@ struct H50DirectionInfo {
   uint32_t       distanceM   = 0;
   const uint8_t *roadName    = nullptr;
   size_t         roadNameLen = 0;
+};
+
+struct H50LaneInfo {
+  bool    active      = false;
+  uint8_t count       = 0;   // 0..8 extracted non-empty lanes (left -> right)
+  uint8_t rawLanes[8] = {};  // H50LaneInfoType (0..14)
+  uint8_t oemLanes[8] = {};  // Mazda OemLaneCode (0..70), 0 = empty/hidden
 };
 
 inline uint16_t h50Be16(const uint8_t *p) {
@@ -495,6 +520,212 @@ inline bool h50ParseDirectionInfo(const H50Frame &f, H50DirectionInfo &out) {
       out.roadNameLen = roadLen;
     }
   }
+  return true;
+}
+
+inline uint8_t h50MazdaIconToLaneDir(uint8_t mazdaIcon) {
+  // Direction bitmask: 0x01=straight, 0x02=left, 0x04=right, 0x08=uleft.
+  switch (mazdaIcon) {
+    case 1:  // HUD_STRAIGHT
+    case 43: // roundabout straight
+      return 0x01u;
+    case 2:  // HUD_LEFT
+    case 4:  // HUD_SLIGHT_LEFT
+    case 11: // HUD_SHARP_LEFT
+    case 15: // HUD_FORK_LEFT
+    case 16: // HUD_MERGE_LEFT
+    case 45: // roundabout slight left
+    case 46: // roundabout left
+    case 48: // roundabout sharp left
+      return 0x02u;
+    case 3:  // HUD_RIGHT
+    case 5:  // HUD_SLIGHT_RIGHT
+    case 7:  // HUD_OFF_RAMP_RIGHT
+    case 9:  // HUD_SHARP_RIGHT
+    case 14: // HUD_FORK_RIGHT
+    case 17: // HUD_MERGE_RIGHT
+    case 39: // roundabout sharp right
+    case 40: // roundabout right
+    case 42: // roundabout slight right
+      return 0x04u;
+    case 13: // HUD_U_TURN_LEFT
+    case 37: // roundabout u-turn
+      return 0x08u;
+    default:
+      return 0x00u;
+  }
+}
+
+inline uint8_t h50LaneTypeDirs(uint8_t laneType) {
+  // Direction bitmask: 0x01=straight, 0x02=left, 0x04=right, 0x08=uleft.
+  switch (laneType) {
+    case kH50LaneLeft:                   return 0x02u;
+    case kH50LaneLeftRight:              return 0x02u | 0x04u;
+    case kH50LaneLeftUleft:              return 0x02u | 0x08u;
+    case kH50LaneRight:                  return 0x04u;
+    case kH50LaneStraight:               return 0x01u;
+    case kH50LaneStraightLeft:           return 0x01u | 0x02u;
+    case kH50LaneStraightLeftRight:      return 0x01u | 0x02u | 0x04u;
+    case kH50LaneStraightLeftRightUleft: return 0x01u | 0x02u | 0x04u | 0x08u;
+    case kH50LaneStraightLeftUleft:      return 0x01u | 0x02u | 0x08u;
+    case kH50LaneStraightRight:          return 0x01u | 0x04u;
+    case kH50LaneStraightRightUleft:     return 0x01u | 0x04u | 0x08u;
+    case kH50LaneStraightUleft:          return 0x01u | 0x08u;
+    case kH50LaneStraightUright:         return 0x01u | 0x04u;
+    case kH50LaneUleft:                  return 0x08u;
+    default:                             return 0x00u;
+  }
+}
+
+inline void h50RecomputeOemLanes(H50LaneInfo &lane, uint8_t currentMazdaIcon) {
+  memset(lane.oemLanes, 0, sizeof(lane.oemLanes));
+  if (!lane.active || lane.count == 0u) return;
+
+  const uint8_t n = (lane.count > 8u) ? 8u : lane.count;
+  const uint8_t target = h50MazdaIconToLaneDir(currentMazdaIcon);
+  bool anyMatch = false;
+  if (target != 0u) {
+    for (uint8_t i = 0; i < n; ++i) {
+      if ((h50LaneTypeDirs(lane.rawLanes[i]) & target) != 0u) {
+        anyMatch = true;
+        break;
+      }
+    }
+  }
+
+  for (uint8_t i = 0; i < n; ++i) {
+    const uint8_t t = lane.rawLanes[i];
+    if (t == kH50LaneNone || t > kH50LaneUleft) {
+      lane.oemLanes[i] = 0u;
+      continue;
+    }
+    const bool rec = !anyMatch || ((h50LaneTypeDirs(t) & target) != 0u);
+    if (rec) {
+      // Use Mazda OEM detail codes (23..48) for combo lanes so basic Table A
+      // clusters render distinct combo arrows instead of collapsing 8..19 to 1.
+      switch (t) {
+        case kH50LaneLeft:
+          lane.oemLanes[i] = 6u;
+          break;
+        case kH50LaneRight:
+          lane.oemLanes[i] = 3u;
+          break;
+        case kH50LaneStraight:
+          lane.oemLanes[i] = 1u;
+          break;
+        case kH50LaneUleft:
+          lane.oemLanes[i] = 7u;
+          break;
+        case kH50LaneLeftUleft:
+          lane.oemLanes[i] = (target == 0x02u) ? 39u : (target == 0x08u ? 40u : 39u);
+          break;
+        case kH50LaneLeftRight:
+          lane.oemLanes[i] = (target == 0x04u) ? 48u : 47u;
+          break;
+        case kH50LaneStraightLeft:
+        case kH50LaneStraightLeftUleft:
+        case kH50LaneStraightUleft:
+          lane.oemLanes[i] = (target == 0x02u || target == 0x08u) ? 33u : 32u;
+          break;
+        case kH50LaneStraightRight:
+        case kH50LaneStraightUright:
+          lane.oemLanes[i] = (target == 0x04u) ? 31u : 30u;
+          break;
+        case kH50LaneStraightLeftRight:
+        case kH50LaneStraightLeftRightUleft:
+        case kH50LaneStraightRightUleft:
+          lane.oemLanes[i] = (target == 0x02u || target == 0x08u) ? 35u
+                             : (target == 0x04u)                  ? 36u
+                                                                  : 34u;
+          break;
+        default:
+          lane.oemLanes[i] = 0u;
+          break;
+      }
+    } else {
+      switch (t) {
+        case kH50LaneLeft:
+          lane.oemLanes[i] = 54u;
+          break;
+        case kH50LaneRight:
+          lane.oemLanes[i] = 51u;
+          break;
+        case kH50LaneStraight:
+          lane.oemLanes[i] = 49u;
+          break;
+        case kH50LaneUleft:
+          lane.oemLanes[i] = 55u;
+          break;
+        case kH50LaneLeftUleft:
+          lane.oemLanes[i] = 63u;
+          break;
+        case kH50LaneLeftRight:
+          lane.oemLanes[i] = 67u;
+          break;
+        case kH50LaneStraightLeft:
+        case kH50LaneStraightLeftUleft:
+        case kH50LaneStraightUleft:
+          lane.oemLanes[i] = 60u;
+          break;
+        case kH50LaneStraightRight:
+        case kH50LaneStraightUright:
+          lane.oemLanes[i] = 59u;
+          break;
+        case kH50LaneStraightLeftRight:
+        case kH50LaneStraightLeftRightUleft:
+        case kH50LaneStraightRightUleft:
+          lane.oemLanes[i] = 61u;
+          break;
+        default:
+          lane.oemLanes[i] = 0u;
+          break;
+      }
+    }
+  }
+}
+
+inline bool h50ParseLaneInfo(const H50Frame &f,
+                             H50LaneInfo &out,
+                             uint8_t currentMazdaIcon = 0u) {
+  out = H50LaneInfo{};
+  if (f.command != kH50CmdLaneInfo || !f.payload || f.payloadSize < 2u) return false;
+  if (f.payload[0] == 0u) {
+    return true;  // active=false, count=0
+  }
+
+  size_t slotCount = f.payload[1];
+  const size_t avail = f.payloadSize - 2u;
+  if (slotCount > avail) slotCount = avail;
+  if (slotCount == 0u) {
+    return true;
+  }
+
+  const uint8_t *slots = f.payload + 2u;
+  size_t first = slotCount;
+  size_t last = 0u;
+  for (size_t i = 0; i < slotCount; ++i) {
+    const uint8_t v = slots[i];
+    if (v != kH50LaneNone && v <= kH50LaneUleft) {
+      if (first == slotCount) first = i;
+      last = i;
+    }
+  }
+  if (first == slotCount) {
+    return true;  // all zero / invalid -> inactive
+  }
+
+  size_t span = (last - first) + 1u;
+  if (span > 8u) {
+    first += (span - 8u) / 2u;
+    span = 8u;
+  }
+  for (size_t i = 0; i < span; ++i) {
+    const uint8_t v = slots[first + i];
+    out.rawLanes[i] = (v <= kH50LaneUleft) ? v : 0u;
+  }
+  out.count = static_cast<uint8_t>(span);
+  out.active = true;
+  h50RecomputeOemLanes(out, currentMazdaIcon);
   return true;
 }
 

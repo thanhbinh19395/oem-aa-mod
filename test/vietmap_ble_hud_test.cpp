@@ -506,11 +506,13 @@ int main()
 
         uint8_t wire[vmhud::kCphMaxFrameBytes];
         const size_t wireLen = vmhud::encodeCphFrame(st, wire);
-        CHECK_EQ_U(wire[0], 0xA8, "magic byte 0xA8 (v2)");
-        CHECK_EQ_U(wireLen, vmhud::kCphV2FrameBytes, "v2 frame len 17 bytes");
+        CHECK_EQ_U(wire[0], 0xA8, "magic byte 0xA8");
+        CHECK_EQ_U(wire[1], 15, "0-lane length byte = 15");
+        CHECK_EQ_U(wireLen, vmhud::kCphMinFrameBytes, "0-lane frame len = 18 bytes");
+        CHECK_EQ_U(wire[16], 0, "0-lane laneCount byte = 0");
 
         vmhud::CphTelemetryState dec;
-        CHECK(vmhud::decodeCphFrame(wire, wireLen, dec), "valid v2 CPH frame decoded");
+        CHECK(vmhud::decodeCphFrame(wire, wireLen, dec), "valid 0-lane CPH frame decoded");
         CHECK(dec.vietmapConnected && !dec.overspeed, "flags round-tripped");
         CHECK_EQ_U(dec.postedSpeedLimit, 60, "postedSpeedLimit=60");
         CHECK_EQ_U(dec.stickySign1, vmhud::kSignNoPassingStart, "stickySign1=noPassingStart");
@@ -521,19 +523,7 @@ int main()
         CHECK_EQ_U(dec.activeSignDistM, 220, "activeSignDistM=220");
         CHECK_EQ_U(dec.upcomingSign2Code, vmhud::kSignTollStation, "upcomingSign2Code=tollStation");
         CHECK_EQ_U(dec.upcomingSign2DistM, 400, "upcomingSign2DistM=400");
-
-        // Legacy 0xA7 v1 frame still decodes cleanly
-        uint8_t legacy[19] = {
-            0xA7, 16, 0x01, 60, 0, 50, 0x01, 0x27, vmhud::kSignNoLeftTurn, 0x00, 0x00, 6,
-            '1', '.', '2', ' ', 'k', 'm', 0
-        };
-        uint8_t lx = 0;
-        for (size_t i = 0; i < 18; ++i) lx ^= legacy[i];
-        legacy[18] = lx;
-        vmhud::CphTelemetryState legDec;
-        CHECK(vmhud::decodeCphFrame(legacy, sizeof(legacy), legDec), "legacy 0xA7 frame still decoded");
-        CHECK_EQ_U(legDec.activeSignCode, vmhud::kSignNoLeftTurn, "legacy activeSignCode=noLeftTurn");
-        CHECK(strcmp(legDec.activeSignText, "1.2 km") == 0, "legacy activeSignText='1.2 km'");
+        CHECK_EQ_U(dec.laneCount, 0, "decoded laneCount=0");
 
         // Distance bucket checks: 50 / 100 / 300 / 500
         CHECK_EQ_U(vmhud::quantizeApproachBucket(0), 0, "bucket 0 -> 0");
@@ -568,6 +558,28 @@ int main()
         // Corrupt XOR checksum byte -> rejected
         wire[wireLen - 1] ^= 0xFF;
         CHECK(!vmhud::decodeCphFrame(wire, wireLen, dec), "corrupted XOR byte rejected");
+
+        // v2 0xA8 with optional 4-lane tail (22 bytes)
+        vmhud::CphTelemetryState laneSt = st;
+        laneSt.laneCount = 4;
+        laneSt.lanes[0] = 54; laneSt.lanes[1] = 49; laneSt.lanes[2] = 31; laneSt.lanes[3] = 3;
+        uint8_t laneWire[vmhud::kCphMaxFrameBytes];
+        const size_t laneWireLen = vmhud::encodeCphFrame(laneSt, laneWire);
+        CHECK_EQ_U(laneWire[0], 0xA8, "lane v2 magic byte 0xA8");
+        CHECK_EQ_U(laneWire[1], 19, "lane v2 length byte = 15 + 4");
+        CHECK_EQ_U(laneWireLen, 22, "lane v2 total len = 18 + 4 = 22 bytes");
+        vmhud::CphTelemetryState laneDec;
+        CHECK(vmhud::decodeCphFrame(laneWire, laneWireLen, laneDec), "lane v2 decoded cleanly");
+        CHECK_EQ_U(laneDec.laneCount, 4, "decoded laneCount=4");
+        CHECK(laneDec.lanes[0] == 54 && laneDec.lanes[1] == 49 &&
+              laneDec.lanes[2] == 31 && laneDec.lanes[3] == 3,
+              "decoded 4 lane codes match");
+        CHECK(vmhud::isCphSemanticChange(st, laneSt), "lane presence triggers CPH semantic change");
+        vmhud::CphTelemetryState laneMod = laneSt;
+        laneMod.lanes[2] = 30;
+        CHECK(vmhud::isCphSemanticChange(laneSt, laneMod), "lane code change triggers CPH semantic change");
+        laneWire[laneWireLen - 1] ^= 0x01;
+        CHECK(!vmhud::decodeCphFrame(laneWire, laneWireLen, laneDec), "corrupted lane v2 XOR rejected");
 
         // Verify CMD 0x01 Slot 0 camera alert extraction vs steady posted-limit records
         auto checkCmd01Alert = [](const uint8_t *payload, size_t n, uint8_t prevLim,
@@ -901,6 +913,82 @@ int main()
 
         rq.reset();
         CHECK(rq.empty() && rq.front() == nullptr, "H50ReplyQueue reset empties queue");
+
+        // 9) H50 LaneInfo (0x05) parsing, centering, highlighting, and clamping
+        {
+            vmhud::H50Frame lf;
+            vmhud::H50LaneInfo li;
+
+            // 4 lanes centered in 9 slots: [0,0, left, straight, straightRight, right, 0,0,0]
+            const uint8_t fourLanes[11] = {
+                1, 9,
+                vmhud::kH50LaneNone, vmhud::kH50LaneNone,
+                vmhud::kH50LaneLeft, vmhud::kH50LaneStraight,
+                vmhud::kH50LaneStraightRight, vmhud::kH50LaneRight,
+                vmhud::kH50LaneNone, vmhud::kH50LaneNone, vmhud::kH50LaneNone,
+            };
+            lf.command = vmhud::kH50CmdLaneInfo;
+            lf.payload = fourLanes;
+            lf.payloadSize = sizeof(fourLanes);
+            CHECK(vmhud::h50ParseLaneInfo(lf, li, /*HUD_RIGHT=*/3), "parse 4-lane centered strip");
+            CHECK(li.active && li.count == 4, "4 active lanes extracted");
+            CHECK_EQ_U(li.oemLanes[0], 54, "left lane greyed (54)");
+            CHECK_EQ_U(li.oemLanes[1], 49, "straight lane greyed (49)");
+            CHECK_EQ_U(li.oemLanes[2], 31, "straight+right combo highlights right (31)");
+            CHECK_EQ_U(li.oemLanes[3], 3,  "right lane recommended (3)");
+            CHECK_EQ_U(li.oemLanes[4], 0,  "slot 4 hidden");
+
+            // Recompute for HUD_STRAIGHT (1) -> left & right greyed, straight & straight+right recommended
+            vmhud::h50RecomputeOemLanes(li, /*HUD_STRAIGHT=*/1);
+            CHECK_EQ_U(li.oemLanes[0], 54, "recompute straight: left greyed (54)");
+            CHECK_EQ_U(li.oemLanes[1], 1,  "recompute straight: straight rec (1)");
+            CHECK_EQ_U(li.oemLanes[2], 30, "recompute straight: straight+right highlights straight (30)");
+            CHECK_EQ_U(li.oemLanes[3], 51, "recompute straight: right greyed (51)");
+
+            // No-match maneuver (destination=8) -> all lanes recommended fallback
+            vmhud::h50RecomputeOemLanes(li, /*HUD_DESTINATION=*/8);
+            CHECK_EQ_U(li.oemLanes[0], 6,  "no-match fallback: left rec (6)");
+            CHECK_EQ_U(li.oemLanes[1], 1,  "no-match fallback: straight rec (1)");
+            CHECK_EQ_U(li.oemLanes[2], 30, "no-match fallback: straight+right detail rec (30)");
+            CHECK_EQ_U(li.oemLanes[3], 3,  "no-match fallback: right rec (3)");
+
+            // Inactive flag clears lane guidance
+            const uint8_t offLanes[11] = {0, 9, 1, 5, 4, 0, 0, 0, 0, 0, 0};
+            lf.payload = offLanes;
+            lf.payloadSize = sizeof(offLanes);
+            CHECK(vmhud::h50ParseLaneInfo(lf, li, 3), "parse activeFlag=0");
+            CHECK(!li.active && li.count == 0, "activeFlag=0 clears lanes");
+
+            // 9 active lanes center-cropped to 8
+            const uint8_t nineLanes[11] = {
+                1, 9,
+                vmhud::kH50LaneLeft, vmhud::kH50LaneStraight, vmhud::kH50LaneStraight,
+                vmhud::kH50LaneStraight, vmhud::kH50LaneStraight, vmhud::kH50LaneStraight,
+                vmhud::kH50LaneStraight, vmhud::kH50LaneStraightRight, vmhud::kH50LaneRight,
+            };
+            lf.payload = nineLanes;
+            lf.payloadSize = sizeof(nineLanes);
+            CHECK(vmhud::h50ParseLaneInfo(lf, li, /*HUD_STRAIGHT=*/1), "parse 9 active lanes");
+            CHECK(li.active && li.count == 8, "9 lanes cropped to 8");
+            CHECK_EQ_U(li.rawLanes[0], vmhud::kH50LaneLeft, "first=0+(9-8)/2 keeps slot 0");
+            CHECK_EQ_U(li.rawLanes[7], vmhud::kH50LaneStraightRight, "cropped slot 7 is straightRight");
+            CHECK_EQ_U(li.oemLanes[0], 54, "cropped left greyed on straight");
+            CHECK_EQ_U(li.oemLanes[7], 30, "cropped straightRight highlights straight");
+
+            // Encrypted round-trip via H50Receiver
+            uint8_t encLane[64];
+            const size_t encLen = vmhud::h50BuildEncryptedFrame(
+                vmhud::kH50CmdLaneInfo, fourLanes, sizeof(fourLanes),
+                0x55667788u, encLane, sizeof(encLane), mockAesCbc, /*rxEndIdxMode=*/false);
+            CHECK_EQ_U(encLen, 32, "H50 0x05 11B payload padded to 32 bytes");
+            bool gotLane = false;
+            rx.reset();
+            rx.feed(encLane, encLen, mockAesCbc, [&](const vmhud::H50Frame &f) {
+                gotLane = vmhud::h50ParseLaneInfo(f, li, /*HUD_RIGHT=*/3);
+            });
+            CHECK(gotLane && li.active && li.count == 4 && li.oemLanes[2] == 31,
+                  "H50Receiver decodes encrypted 0x05 lane frame");
+        }
     }
 
     if (g_fail) {

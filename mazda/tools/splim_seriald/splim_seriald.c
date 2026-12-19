@@ -54,6 +54,8 @@
 #define SPLIM_OVER_TMP   "/tmp/splim_over.tmp"
 #define VMNAV_PATH       "/tmp/vmnav"
 #define VMNAV_TMP        "/tmp/vmnav.tmp"
+#define VMLANE_PATH      "/tmp/vmlane"
+#define VMLANE_TMP       "/tmp/vmlane.tmp"
 #define VMNEXTSPLIM_PATH "/tmp/vmnextsplim"
 #define VMNEXTSPLIM_TMP  "/tmp/vmnextsplim.tmp"
 #define DEBUG_FLAG_PATH  "/tmp/vmhud_debug"
@@ -309,6 +311,48 @@ static void clear_vmnav(void)
 {
     unlink(VMNAV_PATH);
     unlink(VMNAV_TMP);
+}
+
+static void clear_vmlane(void)
+{
+    unlink(VMLANE_PATH);
+    unlink(VMLANE_TMP);
+}
+
+static int write_vmlane(const unsigned int lanes[8])
+{
+    if (!lanes)
+        return -1;
+    for (int i = 0; i < 8; i++) {
+        if (lanes[i] > 70u)
+            return -1;
+    }
+
+    char buf[64];
+    int blen = snprintf(buf, sizeof(buf), "%u %u %u %u %u %u %u %u %ld\n",
+                        lanes[0], lanes[1], lanes[2], lanes[3],
+                        lanes[4], lanes[5], lanes[6], lanes[7], monotonic_sec());
+    if (blen <= 0 || (size_t)blen >= sizeof(buf))
+        return -1;
+
+    int fd = open(VMLANE_TMP, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        fprintf(stderr, LOG_TAG "open vmlane tmp: %s\n", strerror(errno));
+        return -1;
+    }
+    ssize_t wn = write(fd, buf, (size_t)blen);
+    int c_rc = close(fd);
+    if (wn != (ssize_t)blen || c_rc != 0) {
+        fprintf(stderr, LOG_TAG "write vmlane tmp: %s\n", strerror(errno));
+        unlink(VMLANE_TMP);
+        return -1;
+    }
+    if (rename(VMLANE_TMP, VMLANE_PATH) != 0) {
+        fprintf(stderr, LOG_TAG "rename vmlane: %s\n", strerror(errno));
+        unlink(VMLANE_TMP);
+        return -1;
+    }
+    return 0;
 }
 
 static void clear_vmnextsplim(void)
@@ -620,6 +664,58 @@ static int parse_nav_line(const char *line, int *out_active, int *out_icon,
 }
 
 // Accept:
+//   "LANE OFF"
+//   "LANE <c0> <c1> <c2> <c3> <c4> <c5> <c6> <c7>" (each 0..70)
+static int parse_lane_line(const char *line, int *out_active, unsigned int out_lanes[8])
+{
+    const char *p = line;
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (strncmp(p, "LANE", 4) != 0 || (p[4] != ' ' && p[4] != '\t'))
+        return -1;
+    p += 4;
+    while (*p == ' ' || *p == '\t')
+        p++;
+
+    if (strncmp(p, "OFF", 3) == 0) {
+        p += 3;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p != '\0')
+            return -1;
+        *out_active = 0;
+        memset(out_lanes, 0, 8 * sizeof(unsigned int));
+        return 0;
+    }
+
+    int any_nonzero = 0;
+    for (int i = 0; i < 8; i++) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p < '0' || *p > '9')
+            return -1;
+        char *end = NULL;
+        unsigned long v = strtoul(p, &end, 10);
+        if (end == p || v > 70UL)
+            return -1;
+        if (i < 7 && *end != ' ' && *end != '\t')
+            return -1;
+        if (i == 7 && *end != '\0' && *end != ' ' && *end != '\t')
+            return -1;
+        out_lanes[i] = (unsigned int)v;
+        if (v != 0UL) any_nonzero = 1;
+        p = end;
+    }
+    while (*p == ' ' || *p == '\t')
+        p++;
+    if (*p != '\0')
+        return -1;
+
+    *out_active = any_nonzero ? 1 : 0;
+    return 0;
+}
+
+// Accept:
 //   "OVER 0"
 //   "OVER 1"
 static int parse_over_line(const char *line, int *out_over)
@@ -662,6 +758,10 @@ typedef struct {
     char          last_nav_road[VMNAV_ROAD_MAX + 1];
     long          last_nav_mono;
     time_t        last_nav_wall;
+    int           last_lane_active;
+    unsigned int  last_lanes[8];
+    long          last_lane_mono;
+    time_t        last_lane_wall;
 } SerialState;
 
 // Compact nibble-table IEEE 802.3 CRC32 (64 B table, L1-cache friendly on Cortex-A9).
@@ -895,6 +995,7 @@ static void reset_ephemeral_files(SerialState *st)
     clear_splim();
     clear_splim_over();
     clear_vmnav();
+    clear_vmlane();
     clear_vmnextsplim();
     if (st) {
         st->last_limit = -1;
@@ -902,6 +1003,9 @@ static void reset_ephemeral_files(SerialState *st)
         st->last_over = 0;
         st->last_over_mono = -100;
         st->last_nav_active = 0;
+        st->last_lane_active = 0;
+        memset(st->last_lanes, 0, sizeof(st->last_lanes));
+        st->last_lane_mono = -100;
         st->last_next_id = 0;
     }
     notify_hud_wakeup();
@@ -929,6 +1033,8 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
             int nav_icon = 0;
             unsigned long nav_dist = 0;
             char nav_road[VMNAV_ROAD_MAX + 1];
+            int lane_active = 0;
+            unsigned int lane_vals[8];
 
             if (parse_line(buf, &limit) == 0) {
                 long   now_mono = monotonic_sec();
@@ -1060,6 +1166,38 @@ static void feed_byte(int fd, char *buf, size_t *len, int *discard,
                         serial_send(fd, ack);
                     }
                 }
+            } else if (parse_lane_line(buf, &lane_active, lane_vals) == 0) {
+                if (!lane_active) {
+                    if (st->last_lane_active) {
+                        clear_vmlane();
+                        st->last_lane_active = 0;
+                        memset(st->last_lanes, 0, sizeof(st->last_lanes));
+                        notify_hud_wakeup();
+                        serial_logf(0, "lane=OFF");
+                    }
+                } else {
+                    long   now_mono = monotonic_sec();
+                    time_t now_wall = time(NULL);
+                    int changed = (!st->last_lane_active) ||
+                                  (memcmp(lane_vals, st->last_lanes, sizeof(lane_vals)) != 0);
+                    if (changed ||
+                        now_mono - st->last_lane_mono >= NAV_REFRESH_SEC ||
+                        now_wall < st->last_lane_wall ||
+                        now_wall - st->last_lane_wall >= NAV_REFRESH_SEC) {
+                        if (write_vmlane(lane_vals) == 0) {
+                            st->last_lane_mono = now_mono;
+                            st->last_lane_wall = now_wall;
+                            if (changed) {
+                                st->last_lane_active = 1;
+                                memcpy(st->last_lanes, lane_vals, sizeof(lane_vals));
+                                notify_hud_wakeup();
+                                serial_logf(0, "lane=[%u,%u,%u,%u,%u,%u,%u,%u]",
+                                            lane_vals[0], lane_vals[1], lane_vals[2], lane_vals[3],
+                                            lane_vals[4], lane_vals[5], lane_vals[6], lane_vals[7]);
+                            }
+                        }
+                    }
+                }
             } else if (strcmp(buf, "DBG 1") == 0) {
                 set_debug_mode(fd, 1);
             } else if (strcmp(buf, "DBG 0") == 0) {
@@ -1115,6 +1253,7 @@ int main(int argc, char **argv)
 
     clear_splim_over();
     clear_vmnav();
+    clear_vmlane();
     clear_vmnextsplim();
     // Auto-reset debug state and serial log on boot/daemon startup.
     unlink(DEBUG_FLAG_PATH);

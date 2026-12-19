@@ -37,6 +37,8 @@ constexpr const char *kSplimOverPath   = "/tmp/splim_over";
 constexpr const char *kSplimOverTmp    = "/tmp/splim_over.tmp";
 constexpr const char *kVmnavPath       = "/tmp/vmnav";
 constexpr const char *kVmnavTmp        = "/tmp/vmnav.tmp";
+constexpr const char *kVmlanePath      = "/tmp/vmlane";
+constexpr const char *kVmlaneTmp       = "/tmp/vmlane.tmp";
 constexpr const char *kVmnextPath      = "/tmp/vmnextsplim";
 constexpr const char *kVmnextTmp       = "/tmp/vmnextsplim.tmp";
 constexpr const char *kDebugFlagPath   = "/tmp/vmhud_debug";
@@ -273,6 +275,25 @@ void cbClearNav(void *) {
   unlink(kVmnavTmp);
 }
 
+void cbWriteLane(void *, const uint8_t lanes[8]) {
+  if (!lanes) return;
+  for (int i = 0; i < 8; ++i) {
+    if (lanes[i] > 70u) return;
+  }
+  char buf[64];
+  int n = snprintf(buf, sizeof(buf), "%u %u %u %u %u %u %u %u %ld\n",
+                   lanes[0], lanes[1], lanes[2], lanes[3],
+                   lanes[4], lanes[5], lanes[6], lanes[7], monotonicSec());
+  if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
+    (void)atomicWriteFile(kVmlaneTmp, kVmlanePath, buf, static_cast<size_t>(n));
+  }
+}
+
+void cbClearLane(void *) {
+  unlink(kVmlanePath);
+  unlink(kVmlaneTmp);
+}
+
 void cbWakeHud(void *, char code) {
   notifyHudEvent(code);
 }
@@ -442,6 +463,7 @@ int main(int argc, char **argv) {
   cbClearSplim(nullptr);
   cbClearOver(nullptr);
   cbClearNav(nullptr);
+  cbClearLane(nullptr);
   cbClearNextSplim(nullptr);
   unlink(kDebugFlagPath);
   unlink(kDebugFlagTmp);
@@ -483,6 +505,8 @@ int main(int argc, char **argv) {
   ecb.clearNextSplim = cbClearNextSplim;
   ecb.writeNav = cbWriteNav;
   ecb.clearNav = cbClearNav;
+  ecb.writeLane = cbWriteLane;
+  ecb.clearLane = cbClearLane;
   ecb.wakeHud = cbWakeHud;
   ecb.setDebugMode = cbSetDebugMode;
   ecb.disconnectAcl = cbDisconnectAcl;

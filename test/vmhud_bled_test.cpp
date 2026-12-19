@@ -97,6 +97,9 @@ struct MockHarness {
   uint32_t lastNavDist = 0;
   std::string lastNavRoad;
   int clearNavCount = 0;
+  uint8_t lastLanes[8] = {};
+  int writeLaneCount = 0;
+  int clearLaneCount = 0;
   std::vector<char> wakeCodes;
   int debugSet = -1;
   int disconnectCount = 0;
@@ -159,6 +162,16 @@ void hClearNav(void *ctx) {
   auto *h = static_cast<MockHarness *>(ctx);
   h->lastNavIcon = 0; h->lastNavRoad.clear(); h->clearNavCount++;
 }
+void hWriteLane(void *ctx, const uint8_t lanes[8]) {
+  auto *h = static_cast<MockHarness *>(ctx);
+  memcpy(h->lastLanes, lanes, 8);
+  h->writeLaneCount++;
+}
+void hClearLane(void *ctx) {
+  auto *h = static_cast<MockHarness *>(ctx);
+  memset(h->lastLanes, 0, 8);
+  h->clearLaneCount++;
+}
 void hWakeHud(void *ctx, char code) { static_cast<MockHarness *>(ctx)->wakeCodes.push_back(code); }
 void hSetDebug(void *ctx, int en) { static_cast<MockHarness *>(ctx)->debugSet = en; }
 void hDisc(void *ctx) { static_cast<MockHarness *>(ctx)->disconnectCount++; }
@@ -187,6 +200,8 @@ void wireHarness(MockHarness &h, vmhud_ble::VmhudEngine &eng) {
   ecb.clearNextSplim = hClearNext;
   ecb.writeNav = hWriteNav;
   ecb.clearNav = hClearNav;
+  ecb.writeLane = hWriteLane;
+  ecb.clearLane = hClearLane;
   ecb.wakeHud = hWakeHud;
   ecb.setDebugMode = hSetDebug;
   ecb.disconnectAcl = hDisc;
@@ -325,7 +340,7 @@ void testGattDiscoveryAndH50EndToEnd() {
   vmhud::CphTelemetryState cphSt;
   assert(vmhud::decodeCphFrame(h.cphNotifies.back().data(), h.cphNotifies.back().size(), cphSt));
   assert(h.cphNotifies.back().data()[0] == vmhud::kCphV2FrameMagic);
-  assert(h.cphNotifies.back().size() == vmhud::kCphV2FrameBytes);
+  assert(h.cphNotifies.back().size() == vmhud::kCphMinFrameBytes);
   assert(cphSt.vietmapConnected);
   assert(cphSt.cmuConnected);
   assert(cphSt.postedSpeedLimit == 60);
@@ -673,6 +688,102 @@ void testDeflateRawAndCompressedLogTransfer() {
   printf("  [PASS] testDeflateRawAndCompressedLogTransfer\n");
 }
 
+void testH50LaneGuidanceEndToEnd() {
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/tmp/no_bridge_lane.log", "/tmp/no_bled_lane.log");
+  wireHarness(h, eng);
+
+  h.nowMs = 1000;
+  eng.onBleConnect(h.nowMs);
+  eng.onH50SubChange(0x0001u, h.nowMs);
+  {
+    const uint8_t mtuReq[3] = {vmhud_ble::kAttExchangeMtuReq, 0xB9, 0x00};  // 185
+    h.gatt.handleAttPdu(mtuReq, sizeof(mtuReq));
+    const uint8_t req[5] = {vmhud_ble::kAttWriteReq, vmhud_ble::kHdlCphTelCccd, 0x00, 0x01, 0x00};
+    h.gatt.handleAttPdu(req, sizeof(req));
+    assert(h.gatt.cphTelCccd() == 1);
+  }
+
+  auto sendH50 = [&](uint8_t cmd, const uint8_t *payload, size_t plen) {
+    uint8_t frame[256];
+    size_t n = vmhud::h50BuildEncryptedFrame(
+        cmd, payload, plen, 1000u, frame, sizeof(frame), vmhud_ble::aes128Cbc, false);
+    assert(n > 0);
+    eng.onH50Write(frame, n, h.nowMs);
+    eng.tick(h.nowMs);
+  };
+
+  // 1. Send 0x05 lane info first (no maneuver yet -> all lanes recommended)
+  const uint8_t lanes4[11] = {
+      1, 9, 0, 0,
+      vmhud::kH50LaneLeft, vmhud::kH50LaneStraight,
+      vmhud::kH50LaneStraightRight, vmhud::kH50LaneRight,
+      0, 0, 0
+  };
+  sendH50(vmhud::kH50CmdLaneInfo, lanes4, sizeof(lanes4));
+  assert(h.writeLaneCount == 1);
+  assert(h.lastLanes[0] == 6 && h.lastLanes[1] == 1 && h.lastLanes[2] == 30 && h.lastLanes[3] == 3);
+  assert(!h.cphNotifies.empty());
+  {
+    vmhud::CphTelemetryState cph;
+    const auto &pkt = h.cphNotifies.back();
+    assert(pkt.size() == 22u && vmhud::decodeCphFrame(pkt.data(), pkt.size(), cph));
+    assert(cph.laneCount == 4 && cph.lanes[0] == 6 && cph.lanes[1] == 1 &&
+           cph.lanes[2] == 30 && cph.lanes[3] == 3);
+  }
+
+  // 2. Send 0x06 right-turn maneuver -> recomputes & re-emits lanes with right highlighted
+  const uint8_t dirRight[6] = {vmhud::kH50ManeuverTurnRight, 0x00, 0x00, 0xFA, 0, 0};
+  h.nowMs += 100;
+  sendH50(vmhud::kH50CmdDirectionInfo, dirRight, sizeof(dirRight));
+  assert(h.lastNavIcon == 3 && h.lastNavDist == 250);
+  assert(h.writeLaneCount == 2);
+  assert(h.lastLanes[0] == 54 && h.lastLanes[1] == 49 && h.lastLanes[2] == 31 && h.lastLanes[3] == 3);
+  {
+    vmhud::CphTelemetryState cph;
+    const auto &pkt = h.cphNotifies.back();
+    assert(pkt.size() == 22u && vmhud::decodeCphFrame(pkt.data(), pkt.size(), cph));
+    assert(cph.laneCount == 4 && cph.lanes[0] == 54 && cph.lanes[1] == 49 &&
+           cph.lanes[2] == 31 && cph.lanes[3] == 3);
+  }
+
+  // 3. 2 s keepalive refresh re-emits unchanged lanes
+  h.nowMs += vmhud_ble::VmhudEngine::kNavRefreshMs;
+  eng.tick(h.nowMs);
+  assert(h.writeLaneCount == 3);
+
+  // 4. activeFlag=0 clears lanes
+  const uint8_t lanesOff[11] = {0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+  const int clearsBefore = h.clearLaneCount;
+  h.nowMs += 100;
+  sendH50(vmhud::kH50CmdLaneInfo, lanesOff, sizeof(lanesOff));
+  assert(h.clearLaneCount == clearsBefore + 1);
+  assert(h.lastLanes[0] == 0);
+  {
+    vmhud::CphTelemetryState cph;
+    const auto &pkt = h.cphNotifies.back();
+    assert(pkt.size() == 18u && vmhud::decodeCphFrame(pkt.data(), pkt.size(), cph));
+    assert(cph.laneCount == 0);
+  }
+
+  // 5. Re-enable lanes, then nav-off (0x06 maneuver=0) clears lanes
+  h.nowMs += 100;
+  sendH50(vmhud::kH50CmdLaneInfo, lanes4, sizeof(lanes4));
+  assert(h.writeLaneCount == 4);
+  const uint8_t dirOff[4] = {vmhud::kH50ManeuverNone, 0, 0, 0};
+  h.nowMs += 100;
+  sendH50(vmhud::kH50CmdDirectionInfo, dirOff, sizeof(dirOff));
+  assert(h.clearLaneCount == clearsBefore + 2);
+
+  // 6. Re-enable lanes, then BLE disconnect clears lanes
+  h.nowMs += 100;
+  sendH50(vmhud::kH50CmdLaneInfo, lanes4, sizeof(lanes4));
+  assert(h.writeLaneCount == 5);
+  eng.onBleDisconnect(h.nowMs);
+  assert(h.clearLaneCount == clearsBefore + 3);
+  printf("  [PASS] testH50LaneGuidanceEndToEnd\n");
+}
+
 }  // namespace
 
 int main() {
@@ -682,6 +793,7 @@ int main() {
   testFffaFffbDebugAndLogTransfer();
   testHciAclReassembly();
   testDeflateRawAndCompressedLogTransfer();
+  testH50LaneGuidanceEndToEnd();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

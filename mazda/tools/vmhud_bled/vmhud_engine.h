@@ -31,6 +31,8 @@ struct EngineCallbacks {
   void (*clearNextSplim)(void *ctx) = nullptr;
   void (*writeNav)(void *ctx, int icon, uint32_t distM, const char *road) = nullptr;
   void (*clearNav)(void *ctx) = nullptr;
+  void (*writeLane)(void *ctx, const uint8_t lanes[8]) = nullptr;
+  void (*clearLane)(void *ctx) = nullptr;
   void (*wakeHud)(void *ctx, char code) = nullptr;
   void (*setDebugMode)(void *ctx, int enabled) = nullptr;
   void (*disconnectAcl)(void *ctx) = nullptr;
@@ -237,6 +239,34 @@ class VmhudEngine {
       emitNav(navIcon_, navDist_, navRoad_, nowMs, false);
     }
 
+    // 2b. Lane guidance updates & keepalive
+    if (laneOffReq_) {
+      laneOffReq_ = false;
+      if (laneActive_ || lastLaneEmitted_) {
+        laneActive_ = false;
+        emitLaneOff();
+      }
+    }
+    if (laneDirty_) {
+      laneDirty_ = false;
+      if (!pendingLaneActive_ || pendingLane_.count == 0u) {
+        if (laneActive_ || lastLaneEmitted_) {
+          laneActive_ = false;
+          emitLaneOff();
+        }
+      } else {
+        laneActive_ = true;
+        const bool changed = (!lastLaneEmitted_) ||
+                             (memcmp(pendingLane_.oemLanes, lastEmitLane_, sizeof(lastEmitLane_)) != 0);
+        if (changed) {
+          emitLane(pendingLane_.oemLanes, nowMs, true);
+        }
+      }
+    }
+    if (laneActive_ && elapsedSince(nowMs, lastLaneEmitMs_) >= kNavRefreshMs) {
+      emitLane(lastEmitLane_, nowMs, false);
+    }
+
     // 3. SPLIM keepalive
     const uint8_t lim = postedLimit_;
     if (lim >= 5u && lim <= 200u) {
@@ -397,6 +427,7 @@ class VmhudEngine {
     if (cb_.clearSplim) cb_.clearSplim(cb_.ctx);
     if (cb_.clearOver) cb_.clearOver(cb_.ctx);
     if (cb_.clearNav) cb_.clearNav(cb_.ctx);
+    if (cb_.clearLane) cb_.clearLane(cb_.ctx);
     if (cb_.clearNextSplim) cb_.clearNextSplim(cb_.ctx);
     if (cb_.wakeHud) cb_.wakeHud(cb_.ctx, 'W');
   }
@@ -560,6 +591,34 @@ class VmhudEngine {
       return;
     }
 
+    if (frame.command == vmhud::kH50CmdLaneInfo) {
+      const uint8_t activeIcon = pendingNavActive_ ? pendingNavIcon_ : (navGuiding_ ? navIcon_ : 0u);
+      vmhud::H50LaneInfo info;
+      if (vmhud::h50ParseLaneInfo(frame, info, activeIcon)) {
+        pendingLaneActive_ = info.active && (info.count > 0u);
+        pendingLane_ = info;
+        laneDirty_ = true;
+        if (!h50Log_.laneInit ||
+            h50Log_.laneActive != pendingLaneActive_ ||
+            memcmp(h50Log_.laneOem, info.oemLanes, sizeof(h50Log_.laneOem)) != 0) {
+          h50Log_.laneInit = true;
+          h50Log_.laneActive = pendingLaneActive_;
+          memcpy(h50Log_.laneOem, info.oemLanes, sizeof(h50Log_.laneOem));
+          if (cb_.onLog) {
+            char lbuf[128];
+            snprintf(lbuf, sizeof(lbuf),
+                     "H50 LANE active=%d n=%u oem=[%u,%u,%u,%u,%u,%u,%u,%u]",
+                     pendingLaneActive_ ? 1 : 0,
+                     static_cast<unsigned>(info.count),
+                     info.oemLanes[0], info.oemLanes[1], info.oemLanes[2], info.oemLanes[3],
+                     info.oemLanes[4], info.oemLanes[5], info.oemLanes[6], info.oemLanes[7]);
+            cb_.onLog(cb_.ctx, 0, lbuf);
+          }
+        }
+      }
+      return;
+    }
+
     if (frame.command == vmhud::kH50CmdDirectionInfo) {
       vmhud::H50DirectionInfo dir;
       if (vmhud::h50ParseDirectionInfo(frame, dir)) {
@@ -568,11 +627,18 @@ class VmhudEngine {
           pendingNavIcon_ = 0;
           pendingNavDist_ = 0;
           pendingNavRoad_[0] = '\0';
+          pendingLaneActive_ = false;
+          pendingLane_ = vmhud::H50LaneInfo{};
+          laneDirty_ = true;
         } else {
           pendingNavActive_ = true;
           pendingNavIcon_ = dir.mazdaIcon;
           pendingNavDist_ = dir.distanceM;
           sanitizeRoadUtf8(dir.roadName, dir.roadNameLen, pendingNavRoad_, sizeof(pendingNavRoad_));
+          if (pendingLaneActive_ && pendingLane_.count > 0u) {
+            vmhud::h50RecomputeOemLanes(pendingLane_, pendingNavIcon_);
+            laneDirty_ = true;
+          }
         }
         navDirty_ = true;
         if (!h50Log_.navInit ||
@@ -624,6 +690,9 @@ class VmhudEngine {
     h50Log_.upInit = false;
     h50Log_.navInit = false;
     h50Log_.navRoad[0] = '\0';
+    h50Log_.laneInit = false;
+    h50Log_.laneActive = false;
+    memset(h50Log_.laneOem, 0, sizeof(h50Log_.laneOem));
   }
 
   bool sendH50Reply(uint8_t cmd, uint32_t timestamp, uint64_t nowMs) {
@@ -691,6 +760,10 @@ class VmhudEngine {
     pendingNavRoad_[0] = '\0';
     navDirty_ = false;
     navOffReq_ = true;
+    pendingLaneActive_ = false;
+    pendingLane_ = vmhud::H50LaneInfo{};
+    laneDirty_ = false;
+    laneOffReq_ = true;
     cphForceNotify_ = true;
     resetH50LogState();
 
@@ -745,6 +818,21 @@ class VmhudEngine {
     if (cb_.wakeHud) cb_.wakeHud(cb_.ctx, 'W');
   }
 
+  void emitLane(const uint8_t lanes[8], uint64_t nowMs, bool wake) {
+    lastLaneEmitted_ = true;
+    memcpy(lastEmitLane_, lanes, sizeof(lastEmitLane_));
+    lastLaneEmitMs_ = nowMs;
+    if (cb_.writeLane) cb_.writeLane(cb_.ctx, lastEmitLane_);
+    if (wake && cb_.wakeHud) cb_.wakeHud(cb_.ctx, 'W');
+  }
+
+  void emitLaneOff() {
+    lastLaneEmitted_ = false;
+    memset(lastEmitLane_, 0, sizeof(lastEmitLane_));
+    if (cb_.clearLane) cb_.clearLane(cb_.ctx);
+    if (cb_.wakeHud) cb_.wakeHud(cb_.ctx, 'W');
+  }
+
   void refreshCphCharacteristic(uint64_t nowMs) {
     vmhud::CphTelemetryState st{};
     const bool vmActive = vietmapActive();
@@ -774,6 +862,16 @@ class VmhudEngine {
         st.activeSignDistM = upcomingSignDist_;
         st.upcomingSign2Code = upcomingSign2Code_;
         st.upcomingSign2DistM = (upcomingSign2Code_ != vmhud::kSignNone) ? upcomingSign2Dist_ : 0u;
+      }
+
+      if (laneActive_) {
+        uint8_t n = 0;
+        for (uint8_t i = 0; i < 8u; ++i) {
+          if (lastEmitLane_[i] != 0u) {
+            st.lanes[n++] = lastEmitLane_[i];
+          }
+        }
+        st.laneCount = n;
       }
     }
 
@@ -1091,6 +1189,15 @@ class VmhudEngine {
   char lastEmitNavRoad_[kMaxRoadBytes + 1]{};
   uint64_t lastNavEmitMs_ = 0;
 
+  bool pendingLaneActive_ = false;
+  vmhud::H50LaneInfo pendingLane_{};
+  bool laneDirty_ = false;
+  bool laneOffReq_ = false;
+  bool laneActive_ = false;
+  bool lastLaneEmitted_ = false;
+  uint8_t lastEmitLane_[8]{};
+  uint64_t lastLaneEmitMs_ = 0;
+
   uint8_t lastEmittedLimit_ = 0;
   uint64_t lastSplimEmitMs_ = 0;
 
@@ -1128,6 +1235,9 @@ class VmhudEngine {
     uint8_t  navIcon = 0;
     uint32_t navDist = 0;
     char     navRoad[kMaxRoadBytes + 1]{};
+    bool     laneInit = false;
+    bool     laneActive = false;
+    uint8_t  laneOem[8]{};
   } h50Log_{};
 
   LogTransfer logTx_{};
