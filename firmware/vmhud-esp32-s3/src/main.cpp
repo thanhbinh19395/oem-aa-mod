@@ -77,7 +77,8 @@ static std::atomic<uint32_t> g_vmUnsubWatchdogMs{0};
 
 static std::mutex              g_h50ReplyMutex;
 static vmhud::H50ReplyQueue<8> g_h50ReplyQueue;
-static std::atomic<uint8_t>    g_h50StickySignCode{0};
+static std::atomic<uint8_t>    g_h50StickySign1{0};
+static std::atomic<uint8_t>    g_h50StickySign2{0};
 static std::atomic<uint32_t> g_h50PktCount{0};
 static std::atomic<uint8_t>  g_h50LastCmd{0};
 static std::atomic<uint8_t>  g_h50LastLen{0};
@@ -95,6 +96,8 @@ static std::atomic<uint16_t> g_currentSpeed{0};
 static std::atomic<uint32_t> g_lastSpeedRxMs{0};
 static std::atomic<uint8_t>  g_upcomingSignCode{0};
 static std::atomic<uint16_t> g_upcomingSignDist{0};
+static std::atomic<uint8_t>  g_upcomingSign2Code{0};
+static std::atomic<uint16_t> g_upcomingSign2Dist{0};
 static std::atomic<uint32_t> g_upcomingSignRxMs{0};
 static std::atomic<uint8_t>  g_nextLimit{0};
 static std::atomic<uint16_t> g_nextDist{0};
@@ -425,11 +428,15 @@ static void onH50Frame(const vmhud::H50Frame &frame) {
                               ? st.currentSpeedLimit
                               : 0u;
       g_postedLimit.store(lim, std::memory_order_release);
-      uint8_t stickyCode = vmhud::h50StickyAlertToSignCode(st.stickyAlert1);
-      if (stickyCode == vmhud::kSignNone) {
-        stickyCode = vmhud::h50StickyAlertToSignCode(st.stickyAlert2);
+      uint8_t s1 = vmhud::h50StickyAlertToSignCode(st.stickyAlert1);
+      uint8_t s2 = vmhud::h50StickyAlertToSignCode(st.stickyAlert2);
+      if (s2 == s1) s2 = vmhud::kSignNone;
+      if (s1 == vmhud::kSignNone && s2 != vmhud::kSignNone) {
+        s1 = s2;
+        s2 = vmhud::kSignNone;
       }
-      g_h50StickySignCode.store(stickyCode, std::memory_order_release);
+      g_h50StickySign1.store(s1, std::memory_order_release);
+      g_h50StickySign2.store(s2, std::memory_order_release);
 #if VMHUD_HAS_DISPLAY
       if (st.roadName && st.roadNameLen > 0) {
         std::lock_guard<std::mutex> guard(g_roadMutex);
@@ -458,10 +465,14 @@ static void onH50Frame(const vmhud::H50Frame &frame) {
       if (up.signCode != vmhud::kSignNone) {
         g_upcomingSignCode.store(up.signCode, std::memory_order_release);
         g_upcomingSignDist.store(up.signDistM, std::memory_order_relaxed);
+        g_upcomingSign2Code.store(up.sign2Code, std::memory_order_release);
+        g_upcomingSign2Dist.store(up.sign2DistM, std::memory_order_relaxed);
         g_upcomingSignRxMs.store(now, std::memory_order_relaxed);
       } else {
         g_upcomingSignCode.store(vmhud::kSignNone, std::memory_order_release);
         g_upcomingSignDist.store(0, std::memory_order_relaxed);
+        g_upcomingSign2Code.store(vmhud::kSignNone, std::memory_order_release);
+        g_upcomingSign2Dist.store(0, std::memory_order_relaxed);
       }
       debugLogf("[H50] UPCOMING nextLim=%u(%um) sign=0x%02X(%um)\n",
                 (unsigned)up.upcomingSpeedLimit, (unsigned)up.upcomingSpeedDistM,
@@ -539,7 +550,8 @@ static void resetVietMapSessionState() {
     std::lock_guard<std::mutex> guard(g_h50ReplyMutex);
     g_h50ReplyQueue.reset();
   }
-  g_h50StickySignCode.store(vmhud::kSignNone, std::memory_order_release);
+  g_h50StickySign1.store(vmhud::kSignNone, std::memory_order_release);
+  g_h50StickySign2.store(vmhud::kSignNone, std::memory_order_release);
   g_h50HsMask.store(0, std::memory_order_relaxed);
   g_rxH50.reset();
   g_postedLimit.store(0, std::memory_order_release);
@@ -548,6 +560,8 @@ static void resetVietMapSessionState() {
   g_overClearReq.store(true, std::memory_order_release);
   g_upcomingSignCode.store(vmhud::kSignNone, std::memory_order_release);
   g_upcomingSignDist.store(0, std::memory_order_relaxed);
+  g_upcomingSign2Code.store(vmhud::kSignNone, std::memory_order_release);
+  g_upcomingSign2Dist.store(0, std::memory_order_relaxed);
   g_nextLimit.store(0, std::memory_order_release);
   g_nextDist.store(0, std::memory_order_relaxed);
   g_nextResetReq.store(true, std::memory_order_release);
@@ -1206,6 +1220,8 @@ void loop() {
       cphSt.navActive = g_navGuiding;
       cphSt.postedSpeedLimit = (lim >= 5 && lim <= 200) ? lim : 0;
       cphSt.currentSpeed = 0;
+      cphSt.stickySign1 = g_h50StickySign1.load(std::memory_order_acquire);
+      cphSt.stickySign2 = g_h50StickySign2.load(std::memory_order_acquire);
 
       const uint8_t nextLim = (candNextLim >= 5 && candNextLim <= 200 && candNextLim != lim) ? candNextLim : 0;
       cphSt.upcomingSpeedLimit = nextLim;
@@ -1213,17 +1229,15 @@ void loop() {
 
       const uint8_t upSign = g_upcomingSignCode.load(std::memory_order_acquire);
       const uint16_t upDist = g_upcomingSignDist.load(std::memory_order_relaxed);
+      const uint8_t upSign2 = g_upcomingSign2Code.load(std::memory_order_acquire);
+      const uint16_t upDist2 = g_upcomingSign2Dist.load(std::memory_order_relaxed);
       const bool upFresh = (upSign != vmhud::kSignNone) &&
                            (elapsedSince(now, g_upcomingSignRxMs.load(std::memory_order_relaxed)) <= kSignDistStaleMs);
       if (upFresh) {
         cphSt.activeSignCode = upSign;
         cphSt.activeSignDistM = upDist;
-      } else {
-        const uint8_t sticky = g_h50StickySignCode.load(std::memory_order_acquire);
-        if (sticky != vmhud::kSignNone) {
-          cphSt.activeSignCode = sticky;
-          cphSt.activeSignDistM = 0;
-        }
+        cphSt.upcomingSign2Code = upSign2;
+        cphSt.upcomingSign2DistM = (upSign2 != vmhud::kSignNone) ? upDist2 : 0;
       }
     }
 

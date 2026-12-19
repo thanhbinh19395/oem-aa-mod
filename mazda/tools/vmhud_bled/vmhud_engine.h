@@ -477,20 +477,29 @@ class VmhudEngine {
         postedLimit_ = (st.currentSpeedLimit >= 5u && st.currentSpeedLimit <= 200u)
                            ? st.currentSpeedLimit
                            : 0u;
-        uint8_t sticky = vmhud::h50StickyAlertToSignCode(st.stickyAlert1);
-        if (sticky == vmhud::kSignNone) sticky = vmhud::h50StickyAlertToSignCode(st.stickyAlert2);
-        h50StickySignCode_ = sticky;
+        uint8_t s1 = vmhud::h50StickyAlertToSignCode(st.stickyAlert1);
+        uint8_t s2 = vmhud::h50StickyAlertToSignCode(st.stickyAlert2);
+        if (s2 == s1) s2 = vmhud::kSignNone;
+        if (s1 == vmhud::kSignNone && s2 != vmhud::kSignNone) {
+          s1 = s2;
+          s2 = vmhud::kSignNone;
+        }
+        h50StickySign1_ = s1;
+        h50StickySign2_ = s2;
         if (!h50Log_.splimInit ||
             h50Log_.postedLimit != postedLimit_ ||
-            h50Log_.stickySign != h50StickySignCode_) {
+            h50Log_.stickySign1 != h50StickySign1_ ||
+            h50Log_.stickySign2 != h50StickySign2_) {
           h50Log_.splimInit = true;
           h50Log_.postedLimit = postedLimit_;
-          h50Log_.stickySign = h50StickySignCode_;
+          h50Log_.stickySign1 = h50StickySign1_;
+          h50Log_.stickySign2 = h50StickySign2_;
           if (cb_.onLog) {
             char lbuf[64];
-            snprintf(lbuf, sizeof(lbuf), "H50 SPLIM lim=%u sticky=%u",
+            snprintf(lbuf, sizeof(lbuf), "H50 SPLIM lim=%u sticky=(%u,%u)",
                      static_cast<unsigned>(postedLimit_),
-                     static_cast<unsigned>(h50StickySignCode_));
+                     static_cast<unsigned>(h50StickySign1_),
+                     static_cast<unsigned>(h50StickySign2_));
             cb_.onLog(cb_.ctx, 0, lbuf);
           }
         }
@@ -512,28 +521,38 @@ class VmhudEngine {
         if (up.signCode != vmhud::kSignNone) {
           upcomingSignCode_ = up.signCode;
           upcomingSignDist_ = up.signDistM;
+          upcomingSign2Code_ = up.sign2Code;
+          upcomingSign2Dist_ = up.sign2DistM;
           upcomingSignRxMs_ = nowMs;
         } else {
           upcomingSignCode_ = vmhud::kSignNone;
           upcomingSignDist_ = 0;
+          upcomingSign2Code_ = vmhud::kSignNone;
+          upcomingSign2Dist_ = 0;
         }
         if (!h50Log_.upInit ||
             h50Log_.nextLimit != nextLimit_ ||
             h50Log_.nextDist != nextDist_ ||
             h50Log_.upSign != upcomingSignCode_ ||
-            h50Log_.upDist != upcomingSignDist_) {
+            h50Log_.upDist != upcomingSignDist_ ||
+            h50Log_.upSign2 != upcomingSign2Code_ ||
+            h50Log_.upDist2 != upcomingSign2Dist_) {
           h50Log_.upInit = true;
           h50Log_.nextLimit = nextLimit_;
           h50Log_.nextDist = nextDist_;
           h50Log_.upSign = upcomingSignCode_;
           h50Log_.upDist = upcomingSignDist_;
+          h50Log_.upSign2 = upcomingSign2Code_;
+          h50Log_.upDist2 = upcomingSign2Dist_;
           if (cb_.onLog) {
-            char lbuf[80];
-            snprintf(lbuf, sizeof(lbuf), "H50 UP lim=%u@%um sign=%u@%um",
+            char lbuf[96];
+            snprintf(lbuf, sizeof(lbuf), "H50 UP lim=%u@%um s1=%u@%um s2=%u@%um",
                      static_cast<unsigned>(nextLimit_),
                      static_cast<unsigned>(nextDist_),
                      static_cast<unsigned>(upcomingSignCode_),
-                     static_cast<unsigned>(upcomingSignDist_));
+                     static_cast<unsigned>(upcomingSignDist_),
+                     static_cast<unsigned>(upcomingSign2Code_),
+                     static_cast<unsigned>(upcomingSign2Dist_));
             cb_.onLog(cb_.ctx, 0, lbuf);
           }
         }
@@ -651,7 +670,8 @@ class VmhudEngine {
     h50RxSeen_ = false;
     subH50SinceMs_ = 0;
     h50ReplyQueue_.reset();
-    h50StickySignCode_ = vmhud::kSignNone;
+    h50StickySign1_ = vmhud::kSignNone;
+    h50StickySign2_ = vmhud::kSignNone;
     rxH50_.reset();
     postedLimit_ = 0;
     currentSpeed_ = 0;
@@ -659,6 +679,8 @@ class VmhudEngine {
     overClearReq_ = true;
     upcomingSignCode_ = vmhud::kSignNone;
     upcomingSignDist_ = 0;
+    upcomingSign2Code_ = vmhud::kSignNone;
+    upcomingSign2Dist_ = 0;
     nextLimit_ = 0;
     nextDist_ = 0;
     nextResetReq_ = true;
@@ -735,6 +757,8 @@ class VmhudEngine {
       st.navActive = navGuiding_;
       st.postedSpeedLimit = (postedLimit_ >= 5u && postedLimit_ <= 200u) ? postedLimit_ : 0u;
       st.currentSpeed = 0;
+      st.stickySign1 = h50StickySign1_;
+      st.stickySign2 = h50StickySign2_;
 
       if (nextLimit_ >= 5u && nextLimit_ <= 200u &&
           elapsedSince(nowMs, nextRxMs_) <= kNextSourceStaleMs &&
@@ -748,9 +772,8 @@ class VmhudEngine {
       if (upFresh) {
         st.activeSignCode = upcomingSignCode_;
         st.activeSignDistM = upcomingSignDist_;
-      } else if (h50StickySignCode_ != vmhud::kSignNone) {
-        st.activeSignCode = h50StickySignCode_;
-        st.activeSignDistM = 0;
+        st.upcomingSign2Code = upcomingSign2Code_;
+        st.upcomingSign2DistM = (upcomingSign2Code_ != vmhud::kSignNone) ? upcomingSign2Dist_ : 0u;
       }
     }
 
@@ -1036,11 +1059,14 @@ class VmhudEngine {
   vmhud::H50Receiver<vmhud::kH50MaxFrameBytes> rxH50_{};
 
   uint8_t postedLimit_ = 0;
-  uint8_t h50StickySignCode_ = vmhud::kSignNone;
+  uint8_t h50StickySign1_ = vmhud::kSignNone;
+  uint8_t h50StickySign2_ = vmhud::kSignNone;
   uint16_t currentSpeed_ = 0;
   uint64_t lastSpeedRxMs_ = 0;
   uint8_t upcomingSignCode_ = vmhud::kSignNone;
   uint16_t upcomingSignDist_ = 0;
+  uint8_t upcomingSign2Code_ = vmhud::kSignNone;
+  uint16_t upcomingSign2Dist_ = 0;
   uint64_t upcomingSignRxMs_ = 0;
   uint8_t nextLimit_ = 0;
   uint16_t nextDist_ = 0;
@@ -1088,12 +1114,15 @@ class VmhudEngine {
   struct H50LogState {
     bool     splimInit = false;
     uint8_t  postedLimit = 0;
-    uint8_t  stickySign = 0;
+    uint8_t  stickySign1 = 0;
+    uint8_t  stickySign2 = 0;
     bool     upInit = false;
     uint8_t  nextLimit = 0;
     uint16_t nextDist = 0;
     uint8_t  upSign = 0;
     uint16_t upDist = 0;
+    uint8_t  upSign2 = 0;
+    uint16_t upDist2 = 0;
     bool     navInit = false;
     bool     navActive = false;
     uint8_t  navIcon = 0;

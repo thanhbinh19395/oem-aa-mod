@@ -38,9 +38,16 @@ enum VietMapSignCode : uint8_t {
   kSignTollStation       = 0x15,
   kSignRailway           = 0x16,
   kSignTunnel            = 0x17,
+  kSignRestArea          = 0x18,
+  kSignStopLane          = 0x19,
+  kSignNoParkNoStop      = 0x1A,
+  kSignNoParkingOdd      = 0x1B,
+  kSignNoParkingEven     = 0x1C,
   // Camera & checkpoint alerts
   kSignSpeedCamera       = 0x20,
   kSignTrafficCamera     = 0x21,
+  kSignPenaltyCamera     = 0x22,
+  kSignSpeedCheckpoint   = 0x23,
 };
 
 static constexpr float kTrafficSignMinScore  = 0.86f;

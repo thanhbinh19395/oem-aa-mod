@@ -280,7 +280,7 @@ void testGattDiscoveryAndH50EndToEnd() {
   // 7. Send Speed Limit (60 km/h) + sticky No Passing, Upcoming (50 km/h @ 250m + Toll @ 400m),
   //    Roundabout Left @ 180m "Nguyễn Văn Linh", and GPS speed 68 km/h -> triggers OVER 1
   {
-    uint8_t spPayload[5] = {60, vmhud::kH50StickyNoPassingIn, 0, 0, 0};
+    uint8_t spPayload[5] = {60, vmhud::kH50StickyNoPassingIn, vmhud::kH50StickyNoParkingOdd, 0, 0};
     uint8_t frame[64];
     size_t n = vmhud::h50BuildEncryptedFrame(vmhud::kH50CmdSpeedLimitAndStick, spPayload, sizeof(spPayload),
                                              1700000001u, frame, sizeof(frame), vmhud_ble::aes128Cbc, false);
@@ -324,9 +324,13 @@ void testGattDiscoveryAndH50EndToEnd() {
 
   vmhud::CphTelemetryState cphSt;
   assert(vmhud::decodeCphFrame(h.cphNotifies.back().data(), h.cphNotifies.back().size(), cphSt));
+  assert(h.cphNotifies.back().data()[0] == vmhud::kCphV2FrameMagic);
+  assert(h.cphNotifies.back().size() == vmhud::kCphV2FrameBytes);
   assert(cphSt.vietmapConnected);
   assert(cphSt.cmuConnected);
   assert(cphSt.postedSpeedLimit == 60);
+  assert(cphSt.stickySign1 == vmhud::kSignNoPassingStart);
+  assert(cphSt.stickySign2 == vmhud::kSignNoParkingOdd);
   assert(cphSt.upcomingSpeedLimit == 50);
   assert(cphSt.upcomingSpeedDistM == 250);
   assert(cphSt.activeSignCode == vmhud::kSignTollStation);

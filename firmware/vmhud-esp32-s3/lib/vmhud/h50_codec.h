@@ -154,8 +154,10 @@ struct H50UpcomingAlerts {
   H50UpcomingSlot slot[2];
   uint8_t         upcomingSpeedLimit = 0;  // Extracted from any 0xF0 slot
   uint16_t        upcomingSpeedDistM = 0;
-  uint8_t         signCode           = kSignNone;  // Closest non-speed, non-camera sign
+  uint8_t         signCode           = kSignNone;  // Closest non-speed sign
   uint16_t        signDistM          = 0;
+  uint8_t         sign2Code          = kSignNone;  // Second non-speed sign
+  uint16_t        sign2DistM         = 0;
 };
 
 struct H50DirectionInfo {
@@ -196,14 +198,22 @@ inline uint8_t h50UpcomingAlertToSignCode(uint8_t alertType) {
       return kSignResidentialStart;
     case kH50AlertResidentialOut:
       return kSignResidentialEnd;
+    case kH50AlertNationalRestArea:
+      return kSignRestArea;
+    case kH50AlertPenaltyCamera:
+      return kSignPenaltyCamera;
+    case kH50AlertTrafficCamera:
+      return kSignTrafficCamera;
+    case kH50AlertSpeedLimitCamera:
+      return kSignSpeedCamera;
     case kH50AlertNoPassingIn:
       return kSignNoPassingStart;
     case kH50AlertNoPassingOut:
       return kSignNoPassingEnd;
-    // Camera alerts (penaltyCamera, trafficCamera, speedLimitCamera) are disabled per user preference.
-    case kH50AlertPenaltyCamera:
-    case kH50AlertTrafficCamera:
-    case kH50AlertSpeedLimitCamera:
+    case kH50AlertSpeedLimitCheckpoint:
+      return kSignSpeedCheckpoint;
+    case kH50AlertStopLane:
+      return kSignStopLane;
     case kH50AlertSpeedLimit:
     default:
       return kSignNone;
@@ -215,10 +225,13 @@ inline uint8_t h50StickyAlertToSignCode(uint8_t stickyType) {
     case kH50StickyNoPassingIn:
       return kSignNoPassingStart;
     case kH50StickyNoParkNoStop:
+      return kSignNoParkNoStop;
     case kH50StickyNoParking:
-    case kH50StickyNoParkingOdd:
-    case kH50StickyNoParkingEven:
       return kSignNoParking;
+    case kH50StickyNoParkingOdd:
+      return kSignNoParkingOdd;
+    case kH50StickyNoParkingEven:
+      return kSignNoParkingEven;
     default:
       return kSignNone;
   }
@@ -410,7 +423,10 @@ inline bool h50ParseUpcomingAlert(const H50Frame &f, H50UpcomingAlerts &out) {
   if (f.command != kH50CmdUpcomingAlert || !f.payload || f.payloadSize < 5u) return false;
 
   const size_t numSlots = (f.payloadSize >= 10u) ? 2u : 1u;
-  uint32_t bestSignDist = 0xFFFFFFFFu;
+  uint8_t signs[2] = {kSignNone, kSignNone};
+  uint32_t signDists[2] = {0, 0};
+  size_t signCount = 0;
+
   for (size_t s = 0; s < numSlots; ++s) {
     const uint8_t *p = f.payload + s * 5u;
     const uint8_t type = p[0];
@@ -427,12 +443,41 @@ inline bool h50ParseUpcomingAlert(const H50Frame &f, H50UpcomingAlerts &out) {
       }
     } else {
       const uint8_t sc = h50UpcomingAlertToSignCode(type);
-      if (sc != kSignNone && (out.signCode == kSignNone || dist < bestSignDist)) {
-        out.signCode = sc;
-        out.signDistM = (dist > 0xFFFFu) ? 0xFFFFu : static_cast<uint16_t>(dist);
-        bestSignDist = dist;
+      if (sc != kSignNone) {
+        // Deduplicate identical sign codes, keeping the closer distance.
+        bool merged = false;
+        for (size_t k = 0; k < signCount; ++k) {
+          if (signs[k] == sc) {
+            if (dist < signDists[k]) signDists[k] = dist;
+            merged = true;
+            break;
+          }
+        }
+        if (!merged && signCount < 2u) {
+          signs[signCount] = sc;
+          signDists[signCount] = dist;
+          ++signCount;
+        }
       }
     }
+  }
+
+  if (signCount == 2u && signDists[1] < signDists[0]) {
+    const uint8_t tmpC = signs[0];
+    const uint32_t tmpD = signDists[0];
+    signs[0] = signs[1];
+    signDists[0] = signDists[1];
+    signs[1] = tmpC;
+    signDists[1] = tmpD;
+  }
+
+  if (signCount >= 1u) {
+    out.signCode = signs[0];
+    out.signDistM = (signDists[0] > 0xFFFFu) ? 0xFFFFu : static_cast<uint16_t>(signDists[0]);
+  }
+  if (signCount >= 2u) {
+    out.sign2Code = signs[1];
+    out.sign2DistM = (signDists[1] > 0xFFFFu) ? 0xFFFFu : static_cast<uint16_t>(signDists[1]);
   }
   return true;
 }

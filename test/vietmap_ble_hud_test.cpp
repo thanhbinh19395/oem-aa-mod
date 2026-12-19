@@ -497,43 +497,73 @@ int main()
 
         st.upcomingSpeedLimit = 50;
         st.upcomingSpeedDistM = 295;
-        st.activeSignCode = vmhud::kSignNoLeftTurn;
-        st.activeSignDistM = 0;
-        strcpy(st.activeSignText, "1.2 km");
+        st.stickySign1 = vmhud::kSignNoPassingStart;
+        st.stickySign2 = vmhud::kSignNoParkingOdd;
+        st.activeSignCode = vmhud::kSignResidentialStart;
+        st.activeSignDistM = 220;
+        st.upcomingSign2Code = vmhud::kSignTollStation;
+        st.upcomingSign2DistM = 400;
 
         uint8_t wire[vmhud::kCphMaxFrameBytes];
         const size_t wireLen = vmhud::encodeCphFrame(st, wire);
-        CHECK_EQ_U(wire[0], 0xA7, "magic byte 0xA7");
-        CHECK_EQ_U(wireLen, 13 + 6, "frame len 19 bytes (13 + '1.2 km')");
+        CHECK_EQ_U(wire[0], 0xA8, "magic byte 0xA8 (v2)");
+        CHECK_EQ_U(wireLen, vmhud::kCphV2FrameBytes, "v2 frame len 17 bytes");
 
         vmhud::CphTelemetryState dec;
-        CHECK(vmhud::decodeCphFrame(wire, wireLen, dec), "valid CPH frame with raw text decoded");
+        CHECK(vmhud::decodeCphFrame(wire, wireLen, dec), "valid v2 CPH frame decoded");
         CHECK(dec.vietmapConnected && !dec.overspeed, "flags round-tripped");
         CHECK_EQ_U(dec.postedSpeedLimit, 60, "postedSpeedLimit=60");
+        CHECK_EQ_U(dec.stickySign1, vmhud::kSignNoPassingStart, "stickySign1=noPassingStart");
+        CHECK_EQ_U(dec.stickySign2, vmhud::kSignNoParkingOdd, "stickySign2=noParkingOdd");
         CHECK_EQ_U(dec.upcomingSpeedLimit, 50, "upcomingSpeedLimit=50");
         CHECK_EQ_U(dec.upcomingSpeedDistM, 295, "upcomingSpeedDistM=295");
-        CHECK_EQ_U(dec.activeSignCode, vmhud::kSignNoLeftTurn, "activeSignCode=noLeftTurn");
-        CHECK(strcmp(dec.activeSignText, "1.2 km") == 0, "activeSignText='1.2 km' round-tripped");
+        CHECK_EQ_U(dec.activeSignCode, vmhud::kSignResidentialStart, "activeSignCode=residentialStart");
+        CHECK_EQ_U(dec.activeSignDistM, 220, "activeSignDistM=220");
+        CHECK_EQ_U(dec.upcomingSign2Code, vmhud::kSignTollStation, "upcomingSign2Code=tollStation");
+        CHECK_EQ_U(dec.upcomingSign2DistM, 400, "upcomingSign2DistM=400");
 
-        // Identical raw text + 1 km/h GPS drift + overspeed flag change suppressed on CPH FFF9
-        // (overspeed warning is displayed on Mazda HUD instead of CarPlay Live Activity)
+        // Legacy 0xA7 v1 frame still decodes cleanly
+        uint8_t legacy[19] = {
+            0xA7, 16, 0x01, 60, 0, 50, 0x01, 0x27, vmhud::kSignNoLeftTurn, 0x00, 0x00, 6,
+            '1', '.', '2', ' ', 'k', 'm', 0
+        };
+        uint8_t lx = 0;
+        for (size_t i = 0; i < 18; ++i) lx ^= legacy[i];
+        legacy[18] = lx;
+        vmhud::CphTelemetryState legDec;
+        CHECK(vmhud::decodeCphFrame(legacy, sizeof(legacy), legDec), "legacy 0xA7 frame still decoded");
+        CHECK_EQ_U(legDec.activeSignCode, vmhud::kSignNoLeftTurn, "legacy activeSignCode=noLeftTurn");
+        CHECK(strcmp(legDec.activeSignText, "1.2 km") == 0, "legacy activeSignText='1.2 km'");
+
+        // Distance bucket checks: 50 / 100 / 300 / 500
+        CHECK_EQ_U(vmhud::quantizeApproachBucket(0), 0, "bucket 0 -> 0");
+        CHECK_EQ_U(vmhud::quantizeApproachBucket(45), 50, "bucket 45 -> 50");
+        CHECK_EQ_U(vmhud::quantizeApproachBucket(50), 50, "bucket 50 -> 50");
+        CHECK_EQ_U(vmhud::quantizeApproachBucket(80), 100, "bucket 80 -> 100");
+        CHECK_EQ_U(vmhud::quantizeApproachBucket(250), 300, "bucket 250 -> 300");
+        CHECK_EQ_U(vmhud::quantizeApproachBucket(350), 500, "bucket 350 -> 500");
+        CHECK_EQ_U(vmhud::quantizeApproachBucket(600), 501, "bucket 600 -> 501");
+
+        // Identical semantic state + 1 km/h GPS drift + overspeed flag change suppressed on CPH FFF9
         vmhud::CphTelemetryState nextTick = st;
         nextTick.currentSpeed = 59;
         nextTick.overspeed = true;
         CHECK(!vmhud::isCphSemanticChange(st, nextTick),
-              "identical raw text, 1 km/h GPS drift & overspeed transition suppressed on CPH FFF9");
+              "1 km/h GPS drift & overspeed transition suppressed on CPH FFF9");
 
-        // Changing raw CMD 0x06 text across buckets triggers notification, while sub-bucket meter ticks are suppressed
-        strcpy(nextTick.activeSignText, "295 m");
+        // Sub-bucket drift suppressed, bucket crossing triggers change
+        nextTick.upcomingSpeedDistM = 210; // still 300m bucket
+        CHECK(!vmhud::isCphSemanticChange(st, nextTick),
+              "upcoming speed sub-bucket drift (295 -> 210, both 300m) suppressed");
+        nextTick.upcomingSpeedDistM = 95;  // 100m bucket
         CHECK(vmhud::isCphSemanticChange(st, nextTick),
-              "changed raw CMD 0x06 text ('1.2 km' -> '295 m') triggers semantic change");
-        vmhud::CphTelemetryState subBucketTick = nextTick;
-        strcpy(subBucketTick.activeSignText, "245 m");
-        CHECK(!vmhud::isCphSemanticChange(nextTick, subBucketTick),
-              "CMD 0x06 sub-bucket meter drift ('295 m' -> '245 m', both 500m bucket) suppressed");
-        strcpy(subBucketTick.activeSignText, "95 m");
-        CHECK(vmhud::isCphSemanticChange(nextTick, subBucketTick),
-              "CMD 0x06 bucket crossing ('295 m' -> '95 m', 500m -> 100m) triggers semantic change");
+              "upcoming speed bucket crossing (295 -> 95, 300m -> 100m) triggers change");
+
+        // Sticky sign change triggers semantic change
+        vmhud::CphTelemetryState stickyTick = st;
+        stickyTick.stickySign2 = vmhud::kSignNoParkingEven;
+        CHECK(vmhud::isCphSemanticChange(st, stickyTick),
+              "stickySign2 change triggers semantic change");
 
         // Corrupt XOR checksum byte -> rejected
         wire[wireLen - 1] ^= 0xFF;
@@ -750,10 +780,10 @@ int main()
         CHECK_EQ_U(gotUp.signCode, vmhud::kSignResidentialStart, "H50 upcoming ResidentialIn -> kSignResidentialStart");
         CHECK_EQ_U(gotUp.signDistM, 220, "H50 upcoming signDist == 220 m");
 
-        // 5) Camera alerts suppressed in upcomingAlert (user preference)
+        // 5) Camera, rest-area, stop-lane, and 4 parking sticky codes mapped distinctly
         uint8_t camPay[10] = {
-            vmhud::kH50AlertSpeedLimitCamera, 0x00, 0x01, 0x90, 0,
-            vmhud::kH50AlertTrafficCamera,    0x00, 0x00, 0xC8, 0,
+            vmhud::kH50AlertSpeedLimitCamera, 0x00, 0x01, 0x90, 0, // 400m
+            vmhud::kH50AlertTrafficCamera,    0x00, 0x00, 0xC8, 0, // 200m
         };
         const size_t camLen = vmhud::h50BuildEncryptedFrame(
             vmhud::kH50CmdUpcomingAlert, camPay, sizeof(camPay),
@@ -762,7 +792,26 @@ int main()
             vmhud::h50ParseUpcomingAlert(f, gotUp);
         });
         CHECK_EQ_U(gotUp.upcomingSpeedLimit, 0, "H50 camera-only alert has no speed limit");
-        CHECK_EQ_U(gotUp.signCode, vmhud::kSignNone, "H50 camera alerts suppressed to kSignNone");
+        CHECK_EQ_U(gotUp.signCode, vmhud::kSignTrafficCamera, "H50 closer TrafficCamera sorted first");
+        CHECK_EQ_U(gotUp.signDistM, 200, "H50 TrafficCamera dist == 200 m");
+        CHECK_EQ_U(gotUp.sign2Code, vmhud::kSignSpeedCamera, "H50 second SpeedCamera preserved");
+        CHECK_EQ_U(gotUp.sign2DistM, 400, "H50 SpeedCamera dist == 400 m");
+        CHECK_EQ_U(vmhud::h50UpcomingAlertToSignCode(vmhud::kH50AlertPenaltyCamera), vmhud::kSignPenaltyCamera,
+                   "H50 PenaltyCamera -> kSignPenaltyCamera");
+        CHECK_EQ_U(vmhud::h50UpcomingAlertToSignCode(vmhud::kH50AlertSpeedLimitCheckpoint), vmhud::kSignSpeedCheckpoint,
+                   "H50 SpeedLimitCheckpoint -> kSignSpeedCheckpoint");
+        CHECK_EQ_U(vmhud::h50UpcomingAlertToSignCode(vmhud::kH50AlertNationalRestArea), vmhud::kSignRestArea,
+                   "H50 NationalRestArea -> kSignRestArea");
+        CHECK_EQ_U(vmhud::h50UpcomingAlertToSignCode(vmhud::kH50AlertStopLane), vmhud::kSignStopLane,
+                   "H50 StopLane -> kSignStopLane");
+        CHECK_EQ_U(vmhud::h50StickyAlertToSignCode(vmhud::kH50StickyNoParkNoStop), vmhud::kSignNoParkNoStop,
+                   "H50 sticky NoParkNoStop -> kSignNoParkNoStop");
+        CHECK_EQ_U(vmhud::h50StickyAlertToSignCode(vmhud::kH50StickyNoParking), vmhud::kSignNoParking,
+                   "H50 sticky NoParking -> kSignNoParking");
+        CHECK_EQ_U(vmhud::h50StickyAlertToSignCode(vmhud::kH50StickyNoParkingOdd), vmhud::kSignNoParkingOdd,
+                   "H50 sticky NoParkingOdd -> kSignNoParkingOdd");
+        CHECK_EQ_U(vmhud::h50StickyAlertToSignCode(vmhud::kH50StickyNoParkingEven), vmhud::kSignNoParkingEven,
+                   "H50 sticky NoParkingEven -> kSignNoParkingEven");
 
         // 6) directionInfo (cmd=0x06) + updateGPSSpeed (cmd=0x50)
         const char *turnRoad = "Le Loi";
