@@ -905,6 +905,25 @@ void testNextPollTimeoutAdaptive() {
   assert(eng.nextPollTimeoutMs(14600) == 1000);
   // 200ms before 3000ms splim refresh (14000 + 3000 = 17000) -> 200ms
   assert(eng.nextPollTimeoutMs(16800) == 200);
+
+  // Stale GPS speed & upcoming alert must NOT pin poll timeout to 20ms (busy spin).
+  const uint8_t spdPayload[1] = {55};
+  uint8_t spdEnc[16];
+  size_t spdLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdUpdateGpsSpeed, spdPayload, sizeof(spdPayload), 125u,
+      spdEnc, sizeof(spdEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spdEnc, spdLen, 17000);
+  const uint8_t upPayload[8] = {vmhud::kH50AlertSpeedLimit, 0x00, 0x01, 0x2C, 80, 0, 0, 0};
+  uint8_t upEnc[32];
+  size_t upLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdUpcomingAlert, upPayload, sizeof(upPayload), 126u,
+      upEnc, sizeof(upEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(upEnc, upLen, 17000);
+  eng.tick(17000);
+  // Advance past stale deadlines (5s speed / 5s next alert), run tick(), then verify
+  // nextPollTimeoutMs stays relaxed at 1000ms instead of pinning to 20ms.
+  eng.tick(25000);
+  assert(eng.nextPollTimeoutMs(25000) == 1000);
   printf("  [PASS] testNextPollTimeoutAdaptive\n");
 }
 

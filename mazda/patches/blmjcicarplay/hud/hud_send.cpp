@@ -995,7 +995,8 @@ void *sender_main(void *)
 
     // Open @vmhud_hud directly on the sender thread (eliminates the separate
     // splim_ticker_main thread, its 256 KiB stack, and the extra condvar hop).
-    int wake_fd = open_wake_socket();
+    int  wake_fd = open_wake_socket();
+    bool poll_pipe = (g_wake_pipe[0] >= 0);
 
     // [VIETMAP-BLE] When carplay_speed_limit OR carplay_vietmap_nav is enabled,
     // auto-launch splim_seriald (ESP32 CDC "SPLIM" → /tmp/splim, "NAV" → /tmp/vmnav)
@@ -1374,7 +1375,7 @@ void *sender_main(void *)
         int nfds = 0;
         int pipe_idx = -1;
         int sock_idx = -1;
-        if (g_wake_pipe[0] >= 0) {
+        if (poll_pipe && g_wake_pipe[0] >= 0) {
             pipe_idx = nfds;
             pfds[nfds].fd = g_wake_pipe[0];
             pfds[nfds].events = POLLIN;
@@ -1393,14 +1394,32 @@ void *sender_main(void *)
         if (nfds > 0) {
             pr = ::poll(pfds, static_cast<nfds_t>(nfds), wait_ms);
             if (pr > 0) {
-                if (pipe_idx >= 0 && (pfds[pipe_idx].revents & POLLIN)) {
-                    drain_wake_pipe(g_wake_pipe[0]);
-                }
-                if (sock_idx >= 0 && (pfds[sock_idx].revents & POLLIN)) {
-                    if (drain_wake_socket(wake_fd, ipc_inbox)) {
-                        ipc_woke = true;
+                if (pipe_idx >= 0) {
+                    if (pfds[pipe_idx].revents & POLLIN) {
+                        drain_wake_pipe(g_wake_pipe[0]);
+                    }
+                    if (pfds[pipe_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                        LOGW("hud sender: wake pipe error revents=0x%x — disabling pipe poll",
+                             static_cast<unsigned>(pfds[pipe_idx].revents));
+                        poll_pipe = false;
                     }
                 }
+                if (sock_idx >= 0) {
+                    if (pfds[sock_idx].revents & POLLIN) {
+                        if (drain_wake_socket(wake_fd, ipc_inbox)) {
+                            ipc_woke = true;
+                        }
+                    }
+                    if (pfds[sock_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                        LOGW("hud sender: wake socket error revents=0x%x — closing",
+                             static_cast<unsigned>(pfds[sock_idx].revents));
+                        ::close(wake_fd);
+                        wake_fd = -1;
+                    }
+                }
+            } else if (pr < 0 && errno != EINTR) {
+                LOGW("hud sender: poll failed errno=%d — backing off", errno);
+                usleep(50 * 1000);
             }
         } else if (wait_ms > 0) {
             usleep(static_cast<useconds_t>(wait_ms) * 1000u);

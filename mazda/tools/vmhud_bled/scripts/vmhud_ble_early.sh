@@ -37,7 +37,9 @@ elif [ "$strike_rc" -ne 0 ]; then
     skip "cannot persist boot_strikes guard"
 fi
 
-if pidof bds bds.real tpmsbt >/dev/null 2>&1; then
+if pidof bds >/dev/null 2>&1 ||
+   pidof bds.real >/dev/null 2>&1 ||
+   pidof tpmsbt >/dev/null 2>&1; then
     skip "existing Bluetooth owner"
 fi
 

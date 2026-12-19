@@ -462,19 +462,25 @@ class VmhudEngine {
     if (hudOverspeed_) {
       considerDeadline(lastOverEmitMs_ + kNavRefreshMs);
     }
-    if (lastSpeedRxMs_ != 0 && currentSpeed_ > 0) {
+    if (lastSpeedRxMs_ != 0 && currentSpeed_ > 0 &&
+        elapsedSince(nowMs, lastSpeedRxMs_) < kSpeedStaleMs) {
       considerDeadline(lastSpeedRxMs_ + kSpeedStaleMs);
     }
-    if (nextLimit_ >= 5u && nextLimit_ <= 200u) {
+    if (nextLimit_ >= 5u && nextLimit_ <= 200u &&
+        elapsedSince(nowMs, nextRxMs_) < kNextSourceStaleMs) {
       considerDeadline(nextRxMs_ + kNextSourceStaleMs);
     }
     if (latchedNextLimit_ != 0) {
-      considerDeadline(lastNextEmitMs_ + kNextReemitMs);
-      if (nextAbsentSinceMs_ != 0) {
+      if (elapsedSince(nowMs, lastNextEmitMs_) < kNextReemitMs) {
+        considerDeadline(lastNextEmitMs_ + kNextReemitMs);
+      }
+      if (nextAbsentSinceMs_ != 0 &&
+          elapsedSince(nowMs, nextAbsentSinceMs_) < kNextClearDebounceMs) {
         considerDeadline(nextAbsentSinceMs_ + kNextClearDebounceMs);
       }
     }
-    if (upcomingSignCode_ != vmhud::kSignNone) {
+    if (upcomingSignCode_ != vmhud::kSignNone &&
+        elapsedSince(nowMs, upcomingSignRxMs_) < kSignDistStaleMs) {
       considerDeadline(upcomingSignRxMs_ + kSignDistStaleMs);
     }
 
