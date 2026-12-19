@@ -50,10 +50,12 @@ inline uint64_t monotonicMs() {
     return static_cast<uint64_t>(ts.tv_sec) * 1000ull +
            static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
   }
-#endif
+  return static_cast<uint64_t>(time(nullptr)) * 1000ull;
+#else
   if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
   return static_cast<uint64_t>(ts.tv_sec) * 1000ull +
          static_cast<uint64_t>(ts.tv_nsec) / 1000000ull;
+#endif
 }
 
 inline int runBootStrike(int argc, char **argv) {

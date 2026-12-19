@@ -69,10 +69,11 @@ struct timespec monotonicTimespec() {
   if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) == 0) {
     return ts;
   }
-#endif
+#else
   if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
     return ts;
   }
+#endif
   ts.tv_sec = time(nullptr);
   ts.tv_nsec = 0;
   return ts;
