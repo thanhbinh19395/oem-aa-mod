@@ -64,6 +64,7 @@ pfn4  g_real_startnavi = nullptr;
 void            *g_devmgr_handle    = nullptr;
 pthread_once_t   g_resolve_once     = PTHREAD_ONCE_INIT;
 pthread_mutex_t  g_mu               = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t   g_retry_cv         = PTHREAD_COND_INITIALIZER;
 bool             g_services_started = false;
 bool             g_retry_thread_up  = false;
 bool             g_session_active   = false;
@@ -133,39 +134,54 @@ void *navi_retry_thread(void *)
     int      init_attempts = 0;
     int      tbt_attempts  = 0;
     for (;;) {
-        sleep(init_attempts >= 5 ? 15 : 3);
+        void *procH     = nullptr;
+        void *devH      = nullptr;
+        pfn4  fn        = nullptr;
+        bool  need_init = false;
 
-        const bool     rx_seen    = g_nav_rx_seen.load(std::memory_order_relaxed);
-        const bool     tbt_active = g_cp_tbt_active.load(std::memory_order_relaxed);
-        const uint32_t cur_epoch  = g_tbt_epoch.load(std::memory_order_relaxed);
-        if (cur_epoch != last_epoch) {
-            last_epoch   = cur_epoch;
-            tbt_attempts = 0;
-        }
-
-        void *procH      = nullptr;
-        void *devH       = nullptr;
-        pfn4  fn         = nullptr;
-        bool  need_init  = false;
         pthread_mutex_lock(&g_mu);
-        if (g_session_active && g_procH && g_devH && !rx_seen) {
-            need_init = (g_started_devH != g_devH) && (init_attempts < 5);
-            if (need_init || (tbt_active && tbt_attempts < 1)) {
-                procH = g_procH;
-                devH  = g_devH;
-                fn    = g_real_startnavi;
+        for (;;) {
+            const bool     rx_seen    = g_nav_rx_seen.load(std::memory_order_relaxed);
+            const bool     tbt_active = g_cp_tbt_active.load(std::memory_order_relaxed);
+            const uint32_t cur_epoch  = g_tbt_epoch.load(std::memory_order_relaxed);
+            if (cur_epoch != last_epoch) {
+                last_epoch   = cur_epoch;
+                tbt_attempts = 0;
             }
+            if (g_devH != last_devH) {
+                last_devH     = g_devH;
+                init_attempts = 0;
+                tbt_attempts  = 0;
+            }
+            if (g_session_active && g_procH && g_devH && !rx_seen) {
+                need_init = (g_started_devH != g_devH) && (init_attempts < 5);
+                if (need_init || (tbt_active && tbt_attempts < 1)) {
+                    procH = g_procH;
+                    devH  = g_devH;
+                    fn    = g_real_startnavi;
+                    break;
+                }
+            }
+            // Sleep completely until arm_navi() or cp_tbt_entity_cb() signals work.
+            pthread_cond_wait(&g_retry_cv, &g_mu);
         }
         pthread_mutex_unlock(&g_mu);
 
-        if (!fn || !procH || !devH) {
+        sleep(3);
+
+        // Re-check state after backoff in case rx arrived or session ended.
+        pthread_mutex_lock(&g_mu);
+        const bool still_valid =
+            g_session_active && g_procH == procH && g_devH == devH &&
+            !g_nav_rx_seen.load(std::memory_order_relaxed);
+        const bool still_init = still_valid && (g_started_devH != devH) && (init_attempts < 5);
+        const bool still_tbt = still_valid && g_cp_tbt_active.load(std::memory_order_relaxed) &&
+                               (tbt_attempts < 1);
+        pthread_mutex_unlock(&g_mu);
+        if (!fn || (!still_init && !still_tbt)) {
             continue;
         }
-        if (devH != last_devH) {
-            last_devH     = devH;
-            init_attempts = 0;
-            tbt_attempts  = 0;
-        }
+        need_init = still_init;
 
         int attempt_no = 0;
         if (need_init) {
@@ -230,8 +246,11 @@ void cp_tbt_entity_cb(void *conn, void *p_entity, void *p_aux, void *userdata)
         // doing TBT, so wipe our HUD. Verified live: turning nav off fires entity 1->0. The 6s
         // staleness timer stays as a backstop for any unit where this subscribe didn't come up.
         if (e == 1) {
+            pthread_mutex_lock(&g_mu);
             g_cp_tbt_active.store(true, std::memory_order_relaxed);
             g_tbt_epoch.fetch_add(1, std::memory_order_relaxed);
+            pthread_cond_signal(&g_retry_cv);
+            pthread_mutex_unlock(&g_mu);
         } else {
             g_cp_tbt_active.store(false, std::memory_order_relaxed);
             hud_request_clear();
@@ -327,6 +346,9 @@ void arm_navi(const char *from, void *procH, void *devH)
             pthread_detach(th);
             g_retry_thread_up = true;
         }
+    }
+    if (need_start && startnavi) {
+        pthread_cond_signal(&g_retry_cv);
     }
     pthread_mutex_unlock(&g_mu);
 

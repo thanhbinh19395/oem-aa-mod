@@ -432,6 +432,80 @@ class VmhudEngine {
     if (cb_.wakeHud) cb_.wakeHud(cb_.ctx, 'W');
   }
 
+  // Compute an adaptive poll timeout (ms) until the next active engine timer.
+  // Eliminates idle 5 Hz polling when BLE is connected but quiet.
+  int nextPollTimeoutMs(uint64_t nowMs) const {
+    if (!connected_) {
+      return 1000;
+    }
+
+    uint64_t minWait = 1000ull;
+    auto considerDeadline = [&](uint64_t targetMs) {
+      const uint64_t wait = (targetMs > nowMs) ? (targetMs - nowMs) : 0ull;
+      if (wait < minWait) minWait = wait;
+    };
+
+    if (logTx_.active && logTx_.waitingAck) {
+      considerDeadline(logTx_.lastTxMs + kLogAckTimeoutMs);
+    }
+    if (navGuiding_) {
+      considerDeadline(lastNavEmitMs_ + kNavRefreshMs);
+    }
+    if (laneActive_) {
+      considerDeadline(lastLaneEmitMs_ + kNavRefreshMs);
+    }
+    if (postedLimit_ >= 5u && postedLimit_ <= 200u) {
+      considerDeadline(lastSplimEmitMs_ + kSplimRefreshMs);
+    }
+    if (hudOverspeed_) {
+      considerDeadline(lastOverEmitMs_ + kNavRefreshMs);
+    }
+    if (lastSpeedRxMs_ != 0 && currentSpeed_ > 0) {
+      considerDeadline(lastSpeedRxMs_ + kSpeedStaleMs);
+    }
+    if (nextLimit_ >= 5u && nextLimit_ <= 200u) {
+      considerDeadline(nextRxMs_ + kNextSourceStaleMs);
+    }
+    if (latchedNextLimit_ != 0) {
+      considerDeadline(lastNextEmitMs_ + kNextReemitMs);
+      if (nextAbsentSinceMs_ != 0) {
+        considerDeadline(nextAbsentSinceMs_ + kNextClearDebounceMs);
+      }
+    }
+    if (upcomingSignCode_ != vmhud::kSignNone) {
+      considerDeadline(upcomingSignRxMs_ + kSignDistStaleMs);
+    }
+
+    const bool vmLinkReady = subH50_ || h50RxSeen_;
+    if (!h50ReplyQueue_.empty()) {
+      const auto *front = h50ReplyQueue_.front();
+      if (front) {
+        const uint32_t now32 = static_cast<uint32_t>(nowMs);
+        const int32_t diff = static_cast<int32_t>(front->nextTryMs - now32);
+        const uint64_t wait = (diff > 0) ? static_cast<uint64_t>(diff) : kH50ReplyRetryMs;
+        if (wait < minWait) minWait = wait;
+      }
+    }
+    if (vmLinkReady && !hudInfoOk_ && h50ReplyQueue_.empty()) {
+      const uint64_t refMs = subH50_ ? subH50SinceMs_ : connSinceMs_;
+      if (refMs != 0) {
+        considerDeadline(refMs + kH50SubReadyFallbackMs);
+      }
+    }
+    if (vietmapActive() && !subCph_ && !wakeBeaconRequested_) {
+      considerDeadline(hudInfoOkMs_ + kWakePostReadyDelayMs);
+    }
+    if (vmUnsubWatchdogActive_) {
+      considerDeadline(vmUnsubWatchdogMs_ + kVmUnsubGraceMs);
+    } else if (!vmLinkReady) {
+      considerDeadline(connSinceMs_ + kVmOrphanAclGraceMs);
+    }
+
+    if (minWait < 20ull) minWait = 20ull;
+    if (minWait > 1000ull) minWait = 1000ull;
+    return static_cast<int>(minWait);
+  }
+
  private:
   static inline uint64_t elapsedSince(uint64_t now, uint64_t ts) {
     return (now >= ts) ? (now - ts) : 0ull;

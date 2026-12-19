@@ -475,6 +475,16 @@ const char *read_str(const uint8_t *b, long n, int off, char *out, int outsz)
     return out;
 }
 
+// Length-bounded copy without strncpy's full-buffer zero-fill.
+void copy_cstr(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strnlen(src, cap - 1);
+    if (n > 0) memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 uint32_t read_u32(const uint8_t *b, long n, int off)
 {
     if (off < 0 || (long)(off + 4) > n) return 0;
@@ -594,8 +604,7 @@ void emit_selection(int sel)
     g_disp_side   = im.mv.side;
     g_disp_angle  = im.mv.angle;
     g_disp_number = im.mv.number;
-    strncpy(g_disp_road, road, sizeof(g_disp_road) - 1);
-    g_disp_road[sizeof(g_disp_road) - 1] = '\0';
+    copy_cstr(g_disp_road, sizeof(g_disp_road), road);
 
     if (!g_last_pick_log.valid ||
         g_last_pick_log.sel   != sel ||
@@ -618,8 +627,7 @@ void emit_selection(int sel)
         g_last_pick_log.side  = g_disp_side;
         g_last_pick_log.ang   = g_disp_angle;
         g_last_pick_log.num   = g_disp_number;
-        strncpy(g_last_pick_log.road, g_disp_road, sizeof(g_last_pick_log.road) - 1);
-        g_last_pick_log.road[sizeof(g_last_pick_log.road) - 1] = '\0';
+        copy_cstr(g_last_pick_log.road, sizeof(g_last_pick_log.road), g_disp_road);
 
         LOGD("nav PICK sel=%d/%d idx=%u type=%u vi=%u ev=%u side=%u ang=%d num=%d road=\"%s\"",
              sel, g_buf_count, im.idx, im.mtype, im.validInfo,
@@ -632,8 +640,7 @@ void emit_selection(int sel)
         strcmp(g_disp_road, g_emit_road) != 0) {
         g_emit_event = g_disp_event; g_emit_side = g_disp_side;
         g_emit_angle = g_disp_angle; g_emit_number = g_disp_number;
-        strncpy(g_emit_road, g_disp_road, sizeof(g_emit_road) - 1);
-        g_emit_road[sizeof(g_emit_road) - 1] = '\0';
+        copy_cstr(g_emit_road, sizeof(g_emit_road), g_disp_road);
         LOGD("nav HUD: event=%u side=%u angle=%d number=%d road=\"%s\"",
              g_disp_event, g_disp_side, g_disp_angle, g_disp_number, g_disp_road);
         // Push the new turn BEFORE status=1 so the sender thread never wakes
@@ -692,6 +699,12 @@ extern "C" void nav_on_devmgr_msg(const void *msgp, long n)
         }
 
         uint32_t mtype     = read_u32(b, n, kManeuverTypeOff);
+        // Fast-path: 3rd-party mtype==0 bursts (VietMap, etc.) always display
+        // upcomingManeuvers[0] (g_buf[0]). Skip expensive UTF-8 folding + keyword
+        // scans for idx >= 1 on the OEM msgrcv thread.
+        if (mtype == 0 && g_buf_count > 0 && g_buf[0].mtype == 0) {
+            return;
+        }
         uint32_t validInfo = read_u32(b, n, kValidInfoOff);
         uint32_t driveSide = read_u32(b, n, kDriveSideOff);
         uint32_t junction  = read_u32(b, n, kJunctionTypeOff);
@@ -729,10 +742,8 @@ extern "C" void nav_on_devmgr_msg(const void *msgp, long n)
 
         BufManeuver &e = g_buf[g_buf_count++];
         e.mtype = mtype; e.idx = idx; e.validInfo = validInfo; e.mv = mv;
-        strncpy(e.road, road, sizeof(e.road) - 1);
-        e.road[sizeof(e.road) - 1] = '\0';
-        strncpy(e.desc, text, sizeof(e.desc) - 1);   // [#2] keep desc as the strip-text fallback
-        e.desc[sizeof(e.desc) - 1] = '\0';
+        copy_cstr(e.road, sizeof(e.road), road);
+        copy_cstr(e.desc, sizeof(e.desc), text);   // [#2] keep desc as the strip-text fallback
 
         LOGD("nav MAN idx=%u type=%u vi=%u jt=%u jAng=%d ev=%u side=%u ang=%d num=%d "
              "desc=\"%s\" road=\"%s\"",
@@ -780,8 +791,7 @@ extern "C" void nav_on_devmgr_msg(const void *msgp, long n)
             char curr_road[kGuidanceCurrRoadMax];
             read_str(b, n, kGuidanceCurrRoadOff, curr_road, sizeof(curr_road));
             if (has_visible_text(curr_road) && strcmp(curr_road, g_curr_road) != 0) {
-                strncpy(g_curr_road, curr_road, sizeof(g_curr_road) - 1);
-                g_curr_road[sizeof(g_curr_road) - 1] = '\0';
+                copy_cstr(g_curr_road, sizeof(g_curr_road), curr_road);
                 curr_road_updated = true;
                 LOGD("nav GUIDE currRoad=\"%s\"", g_curr_road);
             }

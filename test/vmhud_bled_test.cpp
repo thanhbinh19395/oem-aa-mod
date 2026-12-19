@@ -858,6 +858,55 @@ void testHciFeedRxBytesBackToBack() {
   printf("  [PASS] testHciFeedRxBytesBackToBack\n");
 }
 
+void testNextPollTimeoutAdaptive() {
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt);
+  vmhud_ble::EngineCallbacks cb;
+  cb.ctx = &h;
+  cb.writeSplim = [](void *ctx, int lim) { static_cast<MockHarness *>(ctx)->lastSplim = lim; };
+  eng.setCallbacks(cb);
+
+  // Disconnected -> 1000 ms
+  assert(eng.nextPollTimeoutMs(1000) == 1000);
+
+  // Connected, idle (no H50 yet) -> bounded to 1000 ms (orphan ACL watchdog at 12 s)
+  eng.onBleConnect(1000);
+  assert(eng.nextPollTimeoutMs(1000) == 1000);
+  // Near orphan ACL watchdog expiry (11.8 s elapsed -> 200 ms left)
+  assert(eng.nextPollTimeoutMs(12800) == 200);
+
+  // Active H50 reply waiting -> tight timeout (<= 40 ms)
+  uint8_t q[16];
+  size_t qlen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdQuerySerial, nullptr, 0, 123u, q, sizeof(q), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(q, qlen, 13000);
+  assert(eng.nextPollTimeoutMs(13000) <= 40);
+
+  // After handshake completes and splim active, poll relaxes up to 1000 ms
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x12\x15\x00\x01\x00"), 5);
+  eng.onH50SubChange(1, 13000);
+  // Simulate reply send failure via null callback doesn't pop; reset via disconnect/reconnect
+  eng.onBleDisconnect(13100);
+  eng.onBleConnect(14000);
+  eng.onH50SubChange(1, 14000);
+  const uint8_t spPayload[5] = {60, 0, 0, 0, 0};
+  uint8_t spEnc[32];
+  size_t spLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, spPayload, sizeof(spPayload), 124u,
+      spEnc, sizeof(spEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc, spLen, 14000);
+  eng.tick(14000);
+  // Right after tick (wakeBeaconRequested_ will be scheduled at +500ms)
+  int tAfter = eng.nextPollTimeoutMs(14000);
+  assert(tAfter >= 20 && tAfter <= 500);
+  eng.tick(14600);
+  // Once settled, steady-state splim keepalive (3000ms) clamps to 1000 ms
+  assert(eng.nextPollTimeoutMs(14600) == 1000);
+  // 200ms before 3000ms splim refresh (14000 + 3000 = 17000) -> 200ms
+  assert(eng.nextPollTimeoutMs(16800) == 200);
+  printf("  [PASS] testNextPollTimeoutAdaptive\n");
+}
+
 }  // namespace
 
 int main() {
@@ -870,6 +919,7 @@ int main() {
   testH50LaneGuidanceEndToEnd();
   testBootStrikeHelper();
   testHciFeedRxBytesBackToBack();
+  testNextPollTimeoutAdaptive();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

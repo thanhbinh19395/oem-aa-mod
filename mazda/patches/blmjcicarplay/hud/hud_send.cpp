@@ -48,8 +48,6 @@
 #include <cstring>
 #include <cstddef>
 #include <atomic>
-#include <condition_variable>
-#include <mutex>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -230,13 +228,11 @@ struct NaviSnapshot {
 
 NaviSnapshot            g_snapshot   = {};
 std::atomic<uint32_t>   g_seq{0};
-std::condition_variable g_cv;
-std::mutex              g_cv_mu;
+int                     g_wake_pipe[2] = {-1, -1};
+std::atomic<int>        g_wake_write_fd{-1};
 std::atomic<bool>       g_active{false};        // sender pipeline live (setup done)
 std::atomic<bool>       g_stop{false};          // stop requested
-std::atomic<uint32_t>   g_splim_tick{0};        // [VN-PATCH] 2Hz keepalive tick -> wakes sender to re-assert HUD
-std::atomic<uint32_t>   g_splim_ipc_seq{0};     // event-driven wakeup seq bumped on splim_seriald datagram
-std::atomic<bool>       g_splim_ipc_seen{false};// true once splim_seriald wakeup arrives -> throttle idle file polls to 2s
+std::atomic<bool>       g_splim_ipc_seen{false};// true once splim_seriald/vmhud_bled wakeup arrives -> throttle idle file polls to 2s
 std::atomic<bool>       g_have_guidance{false}; // [KEEPALIVE] route active -> re-assert HUD frame each tick
 std::atomic<long>       g_last_nav{0};          // [NAV-END] unix sec of last nav msg; sender clears HUD if stale
 std::atomic<bool>       g_clear_req{false};     // [NAV-END] in-app nav-off (TBT off, CarPlay still connected) -> blank maneuver, KEEP sign
@@ -259,8 +255,6 @@ std::atomic<bool> g_hud_absent{false};
 
 pthread_t g_sender_thread       = 0;
 bool      g_sender_thread_up    = false;
-pthread_t g_splim_ticker_thread = 0;
-bool      g_splim_ticker_up     = false;
 
 // libjcidbus connection error callback (stored at conn+0x10 and invoked
 // as cb(conn, closure) on connection-level errors). Must be non-NULL —
@@ -474,6 +468,16 @@ static bool read_vmnextsplim(hud_next_splim::IncomingAlert &out)
     return true;
 }
 
+// Length-bounded copy without strncpy's full-buffer zero-fill.
+static inline void copy_cstr(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t n = strnlen(src, cap - 1);
+    if (n > 0) std::memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
 // Build the HUD snapshot shown during the 10-second upcoming speed-limit alert.
 // Uses HUD_STRAIGHT so the Mazda cluster keeps the street-name strip visible
 // (nextManeuverInfo == 0 hides guidancePointName on Mazda HUD).
@@ -491,8 +495,7 @@ static void make_next_splim_snap(uint32_t dist_m, NaviSnapshot &out)
         out.distance_dec  = 0;
         out.distance_unit = 1;  // METERS (never emit unit=0 with live icon)
     }
-    std::strncpy(out.road_name, hud_next_splim::kAlertLabel, sizeof(out.road_name) - 1);
-    out.road_name[sizeof(out.road_name) - 1] = '\0';
+    copy_cstr(out.road_name, sizeof(out.road_name), hud_next_splim::kAlertLabel);
 }
 
 // Override the street-name strip with "QUÁ TỐC" while overspeeding, preserving any active
@@ -510,18 +513,27 @@ static void apply_overspeed_snap(NaviSnapshot &s)
         s.distance_dec  = 0;
         s.distance_unit = 1;  // METERS (never emit unit=0 with live icon)
     }
-    std::strncpy(s.road_name, hud_next_splim::kOverspeedLabel, sizeof(s.road_name) - 1);
-    s.road_name[sizeof(s.road_name) - 1] = '\0';
+    copy_cstr(s.road_name, sizeof(s.road_name), hud_next_splim::kOverspeedLabel);
 }
 
-// Wake the sender thread without a lost-wakeup race against g_cv.wait().
+// Wake the sender thread via the non-blocking self-pipe (lock-free, no lost wakeup).
 inline void wake_sender()
 {
-    {
-        std::lock_guard<std::mutex> lk(g_cv_mu);
+    const int fd = g_wake_write_fd.load(std::memory_order_acquire);
+    if (fd >= 0) {
+        const char b = 'W';
+        (void)::write(fd, &b, 1);
     }
-    g_cv.notify_one();
 }
+
+struct HudRenderCache {
+    bool     valid = false;
+    bool     dbg_hijacked = false;
+    bool     has_lanes = false;
+    uint32_t icon = 0;
+    char     folded_road[sizeof(NaviSnapshot::road_name)] = {};
+    uint8_t  wire_lanes[8] = {};
+};
 
 struct HudLogState {
     bool     valid = false;
@@ -536,14 +548,15 @@ struct HudLogState {
 HudLogState g_last_logged_hud = {};
 
 // Helper: snap vs prev → which OEM HUD calls to make. sender_main owns the
-// prev/sync_bit state and threads them through. Returns false on a send
+// prev/sync_bit/cache state and threads them through. Returns false on a send
 // error so the caller can log; the periodic re-assert retries next tick.
 bool send_one(const NaviSnapshot &cur,
               const NaviSnapshot &prev,
               uint8_t            &sync_bit,
               uint16_t            splim,
               bool                splim_changed,
-              bool                force)
+              bool                force,
+              HudRenderCache     &cache)
 {
     // HUD reported absent by GetHUDStatus — drain the snapshot but emit
     // nothing (producers keep updating it regardless).
@@ -553,13 +566,6 @@ bool send_one(const NaviSnapshot &cur,
     // must still trigger a SEND so Msg1/Msg2/SetRecommLaneReq stay in sync.
     const bool lanes_changed =
         (std::memcmp(cur.lanes, prev.lanes, sizeof(cur.lanes)) != 0);
-    bool has_lanes = false;
-    for (int i = 0; i < 8; ++i) {
-        if (cur.lanes[i] != 0u) {
-            has_lanes = true;
-            break;
-        }
-    }
     bool maneuver_changed = (std::strncmp(cur.road_name, prev.road_name,
                                           sizeof(cur.road_name)) != 0) ||
                             cur.direct_icon != prev.direct_icon ||
@@ -567,13 +573,6 @@ bool send_one(const NaviSnapshot &cur,
                             cur.turn_side   != prev.turn_side   ||
                             cur.turn_number != prev.turn_number ||
                             lanes_changed;
-    // [2026-06-13 REAL-DRIVE REVERT of the BUILD-9 road-only sync gate] On a real drive the HUD
-    // LAGGED: when the maneuver changed but the road name stayed the same/blank (consecutive turns,
-    // road-less turns), the road-only sync_bit gate did NOT bump, so the cluster did NOT refresh and
-    // held the OLD maneuver ("map đổi mà HUD không đổi" + arrow shows blank/stale). The sync_bit now
-    // bumps on ANY maneuver change (maneuver_changed) so the cluster re-renders every time the turn
-    // changes. Cost: the minor street re-page "nháy" on a maneuver change returns — but a
-    // correct+prompt maneuver beats a smooth-but-stale one. (Pure distance ticks still don't bump.)
     bool distance_changed = maneuver_changed ||
                             cur.distance_dec  != prev.distance_dec  ||
                             cur.distance_unit != prev.distance_unit ||
@@ -585,54 +584,33 @@ bool send_one(const NaviSnapshot &cur,
     if (!maneuver_changed && !distance_changed && !splim_changed && !force)
         return true;  // nothing to send = OK (not a failure)
 
+    const bool need_send = (distance_changed || splim_changed || force);
+    if (!need_send) return true;
+
     // Plain-C OEM wire structs (zero heap alloc on every 2 Hz keepalive push).
-    //   VbsNaviHudDisplay (uqyqyy): maneuver icon + distance + speed-limit.
-    //   VbsNaviHudMsg2    (sy):     street-name strip.
     VbsNaviHudDisplay disp = {};
     VbsNaviHudMsg2    msg2 = {};
-    char              road_buf[sizeof(cur.road_name)];
-    road_buf[0] = '\0';
 
-    // [MIRROR NATIVE — verified by decompile RE of thUpdateGuidanceChangeToHUD]
-    // Native re-sends Msg1 (SetHUDDisplayMsgReq) AND Msg2 (SetHUD_Display_Msg2) as an
-    // INSEPARABLE PAIR, UNCONDITIONALLY, on every guidance push — Msg2 is NEVER gated on
-    // road-name change and is NEVER sent without Msg1. So we COUPLE Msg2 to Msg1: build+send
-    // the street strip on the SAME condition as the maneuver frame (distance_changed ||
-    // splim_changed || force), NOT only on a road-name change. This stops the street strip aging
-    // out on the cluster between turns ("tên đường lúc hiện lúc không") and keeps the whole
-    // TBT alive while driving straight (a distance-only push used to send Msg1 ALONE).
-    if (distance_changed || splim_changed || force) {
-        // sync_bit (cluster refresh hint) bumps on ANY maneuver change (road OR turn type/side/
-        // number) — NOT on distance-only refreshes / keep-alives (those keep the same sync_bit).
-        // This forces the cluster to re-render whenever the turn changes (fixes the real-drive
-        // "HUD didn't update / blank arrow" lag).
-        if (maneuver_changed) {
-            // Per reference: bump 1..7 cyclically. The HUD treats a sync_bit
-            // change as a hint to refresh the street-name page.
-            sync_bit = static_cast<uint8_t>((sync_bit % 7) + 1);
-        }
+    const bool debug_now = __builtin_expect(libpatch_is_debug_enabled(), 0);
+    const bool recompute_road_icon =
+        !cache.valid || maneuver_changed || (cur.turn_angle != prev.turn_angle) ||
+        (cache.dbg_hijacked && !debug_now);
 
-        std::strncpy(road_buf, cur.road_name, sizeof(road_buf) - 1);
-        road_buf[sizeof(road_buf) - 1] = '\0';
-        if (libpatch_config::carplay_vn_normalize()) {
-            // [VN-PATCH] Fold Vietnamese 3-byte UTF-8 to the 2-byte/ASCII base
-            // the HUD font can render. E.g. "về hướng" -> "vê hương". Fold in
-            // place (the fold only ever shrinks). '?' = keep unfoldable 3-/4-byte
-            // chars as a visible slot.
-            hud_translit::fold(road_buf, '?');
-        }
-        // [VN-PATCH] An EMPTY road-name makes the Mazda HUD cluster ECU render
-        // GARBAGE (uninitialised font memory) in the street slot. Emit a single
-        // space -> HUD draws a clean blank slot, not garbage.
-        if (road_buf[0] == '\0') {
-            road_buf[0] = ' ';
-            road_buf[1] = '\0';
-        }
-        msg2.guidancePointName = road_buf;
-        msg2.syncBit           = sync_bit;
+    if (maneuver_changed) {
+        // Per reference: bump 1..7 cyclically so cluster refreshes street-name page.
+        sync_bit = static_cast<uint8_t>((sync_bit % 7) + 1);
     }
 
-    if (distance_changed || splim_changed || force) {
+    if (recompute_road_icon) {
+        copy_cstr(cache.folded_road, sizeof(cache.folded_road), cur.road_name);
+        if (libpatch_config::carplay_vn_normalize()) {
+            hud_translit::fold(cache.folded_road, '?');
+        }
+        if (cache.folded_road[0] == '\0') {
+            cache.folded_road[0] = ' ';
+            cache.folded_road[1] = '\0';
+        }
+
         uint32_t icon = 0;
         if (cur.direct_icon != 0) {
             icon = cur.direct_icon;
@@ -645,128 +623,128 @@ bool send_one(const NaviSnapshot &cur,
             icon = kTurnIcons[cur.turn_event][side_idx];
         }
 
-        // Debug aid: when runtime debug is enabled and our mapping produced no glyph for a REAL
-        // maneuver (turn_event != 0), hijack the street strip to show the raw codes so
-        // an observer can record + extend the table.
-        // DO NOT hijack when turn_event == 0 (idle / no maneuver / blankSnap), which
-        // overwrites real road names or pollutes the display with "EV=0 S=0 A=0".
-        if (__builtin_expect(libpatch_is_debug_enabled(), 0) &&
-            icon == 0 && cur.turn_event != 0) {
-            snprintf(road_buf, sizeof(road_buf), "EV=%u S=%u A=%d",
+        cache.dbg_hijacked = false;
+        if (debug_now && icon == 0 && cur.turn_event != 0) {
+            snprintf(cache.folded_road, sizeof(cache.folded_road), "EV=%u S=%u A=%d",
                      static_cast<unsigned>(cur.turn_event),
                      static_cast<unsigned>(cur.turn_side),
                      static_cast<int>(cur.turn_angle));
-            // The dbg_label tracks the raw turn fields, so re-page when it changes even
-            // though the maneuver fields did not already trigger a bump above.
             if (!maneuver_changed) {
                 sync_bit = static_cast<uint8_t>((sync_bit % 7) + 1);
             }
-            msg2.guidancePointName = road_buf;
-            msg2.syncBit           = sync_bit;
             icon = MazdaIcon::HUD_STRAIGHT;
-            // Msg2 is sent below on (distance_changed || splim_changed || force), already true here.
+            cache.dbg_hijacked = true;
         }
-
-        // [4.3] never emit unit=0 with a live maneuver; keep unit=0 when blank
-        // (icon==0, e.g. speed-limit-only mode). [4.5] clamp distance to uint16
-        // so a far maneuver (>65535) can't wrap to a tiny value.
-        int32_t draw = cur.distance_dec;
-        if (draw < 0)      draw = 0;
-        if (draw > 0xFFFF) draw = 0xFFFF;
-        disp.nextManeuverInfo  = icon;
-        disp.distanceValue     = icon ? static_cast<uint16_t>(draw) : static_cast<uint16_t>(0);
-        disp.distanceUnit      = icon ? (cur.distance_unit ? cur.distance_unit
-                                                           : static_cast<uint8_t>(1))
-                                      : static_cast<uint8_t>(0);
-        disp.displaySpeedLimit = splim;                                // [VN-PATCH] km/h
-        disp.displaySpeedUnit  = static_cast<uint8_t>(splim ? 1 : 0);  // [VN-PATCH] 1=km/h, 0=none
-        disp.text_ID3          = sync_bit;
+        cache.icon = icon;
+    } else if (debug_now && cache.icon == 0 && cur.turn_event != 0 && !cache.dbg_hijacked) {
+        snprintf(cache.folded_road, sizeof(cache.folded_road), "EV=%u S=%u A=%d",
+                 static_cast<unsigned>(cur.turn_event),
+                 static_cast<unsigned>(cur.turn_side),
+                 static_cast<int>(cur.turn_angle));
+        if (!maneuver_changed) {
+            sync_bit = static_cast<uint8_t>((sync_bit % 7) + 1);
+        }
+        cache.icon = MazdaIcon::HUD_STRAIGHT;
+        cache.dbg_hijacked = true;
     }
 
-    if (distance_changed || splim_changed || force) {
-        const bool log_changed =
-            !g_last_logged_hud.valid ||
-            g_last_logged_hud.icon  != disp.nextManeuverInfo ||
-            g_last_logged_hud.dist  != disp.distanceValue ||
-            g_last_logged_hud.unit  != disp.distanceUnit ||
-            g_last_logged_hud.splim != disp.displaySpeedLimit ||
-            g_last_logged_hud.sync  != disp.text_ID3 ||
-            std::strncmp(g_last_logged_hud.road, road_buf, sizeof(g_last_logged_hud.road)) != 0 ||
-            std::memcmp(g_last_logged_hud.lanes, cur.lanes, sizeof(g_last_logged_hud.lanes)) != 0;
-
-        if (log_changed) {
-            LOGV("hud_send: SetHUDDisplayMsgReq icon=%u dist=%u unit=%u splim=%u sync=%u",
-                 static_cast<unsigned>(disp.nextManeuverInfo),
-                 static_cast<unsigned>(disp.distanceValue),
-                 static_cast<unsigned>(disp.distanceUnit),
-                 static_cast<unsigned>(disp.displaySpeedLimit),
-                 static_cast<unsigned>(disp.text_ID3));
-        }
-        int rc = VBS_NAVI_SetHUDDisplayMsgReq(g_conn, &disp, nullptr, nullptr, nullptr);
-        if (rc != 0) {
-            g_last_logged_hud.valid = false;
-            LOGE("hud_send: SetHUDDisplayMsgReq failed rc=%d", rc);
-            return false;
-        }
-
-        if (log_changed) {
-            LOGV("hud_send: SetHUD_Display_Msg2 road=\"%s\" sync=%u",
-                 road_buf, static_cast<unsigned>(msg2.syncBit));
-        }
-        rc = VBS_NAVI_TMC_SetHUD_Display_Msg2(g_conn, &msg2, nullptr, nullptr, nullptr);
-        if (rc != 0) {
-            g_last_logged_hud.valid = false;
-            LOGE("hud_send: SetHUD_Display_Msg2 failed rc=%d", rc);
-            return false;
-        }
-
-        if (lanes_changed || (force && has_lanes)) {
-            uint8_t wire[8];
-            for (int i = 0; i < 8; ++i) {
-                const uint8_t code = cur.lanes[i];
-                wire[i] = (code == OEM_LANE_NONE)
-                              ? kVbsLaneHidden
-                              : oem_lane_glyph(static_cast<OemLaneCode>(code), OEM_LANE_TABLE_A);
-            }
-            const uint8_t *lane_data  = wire;
-            const uint32_t lane_count = sizeof(wire);
-            int lrc = VBS_NAVI_SetRecommLaneReq(g_conn, &lane_data, &lane_count,
-                                                nullptr, nullptr);
-            if (log_changed || lrc != 0) {
-                LOGV("hud_send: SetRecommLaneReq sync=%u [%u %u %u %u %u %u %u %u] rc=%d",
-                     static_cast<unsigned>(sync_bit),
-                     wire[0], wire[1], wire[2], wire[3],
-                     wire[4], wire[5], wire[6], wire[7], lrc);
-            }
-            if (lrc != 0) {
-                LOGE("hud_send: SetRecommLaneReq failed rc=%d", lrc);
+    if (!cache.valid || lanes_changed) {
+        bool has_lanes = false;
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t code = cur.lanes[i];
+            if (code != OEM_LANE_NONE) {
+                has_lanes = true;
+                cache.wire_lanes[i] = oem_lane_glyph(static_cast<OemLaneCode>(code), OEM_LANE_TABLE_A);
+            } else {
+                cache.wire_lanes[i] = kVbsLaneHidden;
             }
         }
+        cache.has_lanes = has_lanes;
+    }
+    cache.valid = true;
 
-        if (log_changed) {
-            g_last_logged_hud.valid = true;
-            g_last_logged_hud.icon  = disp.nextManeuverInfo;
-            g_last_logged_hud.dist  = disp.distanceValue;
-            g_last_logged_hud.unit  = disp.distanceUnit;
-            g_last_logged_hud.splim = disp.displaySpeedLimit;
-            g_last_logged_hud.sync  = disp.text_ID3;
-            std::strncpy(g_last_logged_hud.road, road_buf, sizeof(g_last_logged_hud.road) - 1);
-            g_last_logged_hud.road[sizeof(g_last_logged_hud.road) - 1] = '\0';
-            std::memcpy(g_last_logged_hud.lanes, cur.lanes, sizeof(g_last_logged_hud.lanes));
+    msg2.guidancePointName = cache.folded_road;
+    msg2.syncBit           = sync_bit;
+
+    int32_t draw = cur.distance_dec;
+    if (draw < 0)      draw = 0;
+    if (draw > 0xFFFF) draw = 0xFFFF;
+    disp.nextManeuverInfo  = cache.icon;
+    disp.distanceValue     = cache.icon ? static_cast<uint16_t>(draw) : static_cast<uint16_t>(0);
+    disp.distanceUnit      = cache.icon ? (cur.distance_unit ? cur.distance_unit
+                                                             : static_cast<uint8_t>(1))
+                                        : static_cast<uint8_t>(0);
+    disp.displaySpeedLimit = splim;
+    disp.displaySpeedUnit  = static_cast<uint8_t>(splim ? 1 : 0);
+    disp.text_ID3          = sync_bit;
+
+    const bool log_changed =
+        !g_last_logged_hud.valid ||
+        g_last_logged_hud.icon  != disp.nextManeuverInfo ||
+        g_last_logged_hud.dist  != disp.distanceValue ||
+        g_last_logged_hud.unit  != disp.distanceUnit ||
+        g_last_logged_hud.splim != disp.displaySpeedLimit ||
+        g_last_logged_hud.sync  != disp.text_ID3 ||
+        std::strncmp(g_last_logged_hud.road, cache.folded_road, sizeof(g_last_logged_hud.road)) != 0 ||
+        std::memcmp(g_last_logged_hud.lanes, cur.lanes, sizeof(g_last_logged_hud.lanes)) != 0;
+
+    if (log_changed) {
+        LOGV("hud_send: SetHUDDisplayMsgReq icon=%u dist=%u unit=%u splim=%u sync=%u",
+             static_cast<unsigned>(disp.nextManeuverInfo),
+             static_cast<unsigned>(disp.distanceValue),
+             static_cast<unsigned>(disp.distanceUnit),
+             static_cast<unsigned>(disp.displaySpeedLimit),
+             static_cast<unsigned>(disp.text_ID3));
+    }
+    int rc = VBS_NAVI_SetHUDDisplayMsgReq(g_conn, &disp, nullptr, nullptr, nullptr);
+    if (rc != 0) {
+        g_last_logged_hud.valid = false;
+        LOGE("hud_send: SetHUDDisplayMsgReq failed rc=%d", rc);
+        return false;
+    }
+
+    if (log_changed) {
+        LOGV("hud_send: SetHUD_Display_Msg2 road=\"%s\" sync=%u",
+             cache.folded_road, static_cast<unsigned>(msg2.syncBit));
+    }
+    rc = VBS_NAVI_TMC_SetHUD_Display_Msg2(g_conn, &msg2, nullptr, nullptr, nullptr);
+    if (rc != 0) {
+        g_last_logged_hud.valid = false;
+        LOGE("hud_send: SetHUD_Display_Msg2 failed rc=%d", rc);
+        return false;
+    }
+
+    if (lanes_changed || (force && cache.has_lanes)) {
+        const uint8_t *lane_data  = cache.wire_lanes;
+        const uint32_t lane_count = sizeof(cache.wire_lanes);
+        int lrc = VBS_NAVI_SetRecommLaneReq(g_conn, &lane_data, &lane_count,
+                                            nullptr, nullptr);
+        if (log_changed || lrc != 0) {
+            LOGV("hud_send: SetRecommLaneReq sync=%u [%u %u %u %u %u %u %u %u] rc=%d",
+                 static_cast<unsigned>(sync_bit),
+                 cache.wire_lanes[0], cache.wire_lanes[1], cache.wire_lanes[2], cache.wire_lanes[3],
+                 cache.wire_lanes[4], cache.wire_lanes[5], cache.wire_lanes[6], cache.wire_lanes[7], lrc);
         }
+        if (lrc != 0) {
+            LOGE("hud_send: SetRecommLaneReq failed rc=%d", lrc);
+        }
+    }
+
+    if (log_changed) {
+        g_last_logged_hud.valid = true;
+        g_last_logged_hud.icon  = disp.nextManeuverInfo;
+        g_last_logged_hud.dist  = disp.distanceValue;
+        g_last_logged_hud.unit  = disp.distanceUnit;
+        g_last_logged_hud.splim = disp.displaySpeedLimit;
+        g_last_logged_hud.sync  = disp.text_ID3;
+        copy_cstr(g_last_logged_hud.road, sizeof(g_last_logged_hud.road), cache.folded_road);
+        std::memcpy(g_last_logged_hud.lanes, cur.lanes, sizeof(g_last_logged_hud.lanes));
     }
     return true;
 }
 
-// [2026-06-13] kNavStaleSec + stale-route auto-clear REMOVED — they wiped the HUD when the nav
-// stream merely PAUSED (stopped at a light) during ACTIVE nav. send_clear() below remains, used
-// only by the one-shot startup-clear (wipe a stale cluster frame at bring-up before any route).
-
-// Push a blank maneuver frame + blank street strip to WIPE the HUD. Used by the stale-route
-// auto-clear and by the fresh-bring-up clear (the cluster ECU keeps the last frame across a
-// cold boot / source switch and we never get a teardown to undo it). Returns false on a send
-// error so the caller can retry next tick. Bumps sync_bit so the cluster re-pages the strip.
-bool send_clear(uint8_t &sync_bit)
+// Push a blank maneuver frame + blank street strip to WIPE the HUD.
+bool send_clear(uint8_t &sync_bit, HudRenderCache &cache)
 {
     if (g_conn == nullptr) return false;
     if (g_hud_absent.load(std::memory_order_acquire)) return true;   // no HUD -> nothing to wipe
@@ -791,6 +769,7 @@ bool send_clear(uint8_t &sync_bit)
     const uint32_t lane_count = sizeof(kClearLanes);
     (void)VBS_NAVI_SetRecommLaneReq(g_conn, &lane_data, &lane_count, nullptr, nullptr);
 
+    cache.valid = false;
     g_last_logged_hud.valid = false;
     LOGD("hud_send: HUD cleared (blank maneuver + street + lanes)");
     return true;
@@ -894,73 +873,38 @@ static int open_wake_socket()
 #endif
 }
 
-// [VN-PATCH] Event-driven wakeup + ~2Hz keepalive ticker: blocks in poll(500 ms)
-// on abstract @vmhud_hud so splim_seriald changes wake sender_main in <1 ms
-// with zero busy-spinning, while idle timeouts keep the 2Hz native HUD
-// keepalive cadence. Deliberately avoids std::condition_variable::wait_for
-// (needs GLIBCXX_3.4.19 which the CMU's libstdc++ lacks).
-void *splim_ticker_main(void *)
+// Drain the abstract @vmhud_hud socket (1-byte control/wakeup datagrams).
+static bool drain_wake_socket(int wake_fd)
 {
-    int wake_fd = open_wake_socket();
-    int64_t next_tick_ms = mono_ms() + 500LL;
-    while (!g_stop.load(std::memory_order_relaxed)) {
-        if (wake_fd >= 0) {
-            const int64_t now = mono_ms();
-            int wait_ms = static_cast<int>(next_tick_ms - now);
-            if (wait_ms < 0) wait_ms = 0;
-            if (wait_ms > 500) wait_ms = 500;
-            struct pollfd pfd = { wake_fd, POLLIN, 0 };
-            int pr = ::poll(&pfd, 1, wait_ms);
-            if (g_stop.load(std::memory_order_relaxed)) break;
-            bool woke = false;
-            if (pr > 0 && (pfd.revents & POLLIN)) {
-                char drain[32];
-                ssize_t rn;
-                bool telemetry_wake = false;
-                while ((rn = ::recv(wake_fd, drain, sizeof(drain), MSG_DONTWAIT)) > 0) {
-                    // Coalesce burst wakeups; handle in-band 1-byte debug toggles
-                    // ('D' = debug ON, 'd' = debug OFF + auto-truncate log).
-                    for (ssize_t i = 0; i < rn; ++i) {
-                        if (drain[i] == 'D') {
-                            libpatch_set_runtime_debug(true);
-                            LOGD("=== runtime debug ENABLED ===");
-                        } else if (drain[i] == 'd') {
-                            libpatch_set_runtime_debug(false);
-                            carplay_truncate_log();
-                        } else {
-                            telemetry_wake = true;
-                        }
-                    }
-                }
-                if (telemetry_wake) {
-                    g_splim_ipc_seen.store(true, std::memory_order_relaxed);
-                    g_splim_ipc_seq.fetch_add(1, std::memory_order_release);
-                    woke = true;
-                }
+    bool telemetry_wake = false;
+    if (wake_fd < 0) return false;
+    char drain[32];
+    ssize_t rn;
+    while ((rn = ::recv(wake_fd, drain, sizeof(drain), MSG_DONTWAIT)) > 0) {
+        for (ssize_t i = 0; i < rn; ++i) {
+            if (drain[i] == 'D') {
+                libpatch_set_runtime_debug(true);
+                LOGD("=== runtime debug ENABLED ===");
+            } else if (drain[i] == 'd') {
+                libpatch_set_runtime_debug(false);
+                carplay_truncate_log();
+            } else {
+                telemetry_wake = true;
             }
-            if (pr < 0 && errno == EINTR) continue;
-            // Always fire the 2Hz keepalive tick every 500 ms even when frequent
-            // IPC wakeups (e.g. NEXTSPLIM distance ticks) return from poll early.
-            const int64_t after = mono_ms();
-            if (after >= next_tick_ms || pr == 0) {
-                g_splim_tick.fetch_add(1, std::memory_order_relaxed);
-                next_tick_ms = after + 500LL;
-                woke = true;
-            }
-            if (woke) {
-                wake_sender();
-            }
-        } else {
-            usleep(500 * 1000);   // ~2Hz native cadence fallback
-            if (g_stop.load(std::memory_order_relaxed)) break;
-            g_splim_tick.fetch_add(1, std::memory_order_relaxed);
-            wake_sender();
         }
     }
-    if (wake_fd >= 0) {
-        ::close(wake_fd);
+    if (telemetry_wake) {
+        g_splim_ipc_seen.store(true, std::memory_order_relaxed);
     }
-    return nullptr;
+    return telemetry_wake;
+}
+
+static void drain_wake_pipe(int read_fd)
+{
+    if (read_fd < 0) return;
+    char drain[32];
+    while (::read(read_fd, drain, sizeof(drain)) > 0) {
+    }
 }
 
 void *sender_main(void *)
@@ -974,12 +918,9 @@ void *sender_main(void *)
     g_active.store(true, std::memory_order_release);
     LOGD("hud sender: HUD plumbing ready (OEM transport)");
 
-    // Start the ~2Hz splim/keep-alive ticker now the pipeline is live.
-    if (preload_thread_create(&g_splim_ticker_thread, splim_ticker_main, nullptr) == 0) {
-        g_splim_ticker_up = true;
-    } else {
-        LOGC("hud sender: failed to spawn splim ticker (HUD still works on CarPlay changes)");
-    }
+    // Open @vmhud_hud directly on the sender thread (eliminates the separate
+    // splim_ticker_main thread, its 256 KiB stack, and the extra condvar hop).
+    int wake_fd = open_wake_socket();
 
     // [VIETMAP-BLE] When carplay_speed_limit OR carplay_vietmap_nav is enabled,
     // auto-launch splim_seriald (ESP32 CDC "SPLIM" → /tmp/splim, "NAV" → /tmp/vmnav)
@@ -997,24 +938,26 @@ void *sender_main(void *)
         }
     }
 
-    NaviSnapshot prev = {};
-    uint8_t      sync_bit = 0;
-    uint32_t     last_processed = 0;
-    uint16_t     prev_splim = 0;
-    bool         prev_over = false;
-    bool         prev_vmnav = false;
-    bool         pending_restore = false;
-    uint32_t     last_tick = 0;
-    uint32_t     last_ipc_seq = 0;
-    int64_t      last_file_poll_ms = 0;
-    uint16_t     cached_splim = 0;
-    bool         cached_over = false;
-    bool         cached_has_inc = false;
+    NaviSnapshot   prev = {};
+    HudRenderCache render_cache = {};
+    uint8_t        sync_bit = 0;
+    uint32_t       last_processed = 0;
+    uint16_t       prev_splim = 0;
+    bool           prev_over = false;
+    bool           prev_vmnav = false;
+    bool           pending_restore = false;
+    bool           ipc_woke = false;
+    bool           keepalive_due = false;
+    int64_t        next_keepalive_ms = mono_ms() + 500LL;
+    int64_t        last_file_poll_ms = 0;
+    uint16_t       cached_splim = 0;
+    bool           cached_over = false;
+    bool           cached_has_inc = false;
     hud_next_splim::IncomingAlert cached_inc_alert = {};
-    bool         cached_has_vmnav = false;
-    NaviSnapshot cached_vmnav = {};
-    bool         cached_has_vmlane = false;
-    uint8_t      cached_vmlane[8] = {};
+    bool           cached_has_vmnav = false;
+    NaviSnapshot   cached_vmnav = {};
+    bool           cached_has_vmlane = false;
+    uint8_t        cached_vmlane[8] = {};
     hud_next_splim::AlertController next_ctrl;
 
     // [NAV-END] Fresh bring-up: if no route is active (neither CarPlay iAP2 nor
@@ -1022,7 +965,7 @@ void *sender_main(void *)
     // session / cold boot.
     NaviSnapshot init_vmnav = {};
     if (!g_have_guidance.load(std::memory_order_relaxed) && !read_vmnav(init_vmnav)) {
-        if (send_clear(sync_bit))
+        if (send_clear(sync_bit, render_cache))
             LOGD("hud sender: startup HUD clear (no active route)");
     }
 
@@ -1041,10 +984,8 @@ void *sender_main(void *)
             if (s1 == s2) break;
         }
 
-        const uint32_t cur_ipc_seq = g_splim_ipc_seq.load(std::memory_order_acquire);
-        const bool ipc_woke = (cur_ipc_seq != last_ipc_seq);
         const int64_t now_ms = mono_ms();
-        // Once splim_seriald event-driven wakeups are active, only re-poll /tmp/*
+        // Once splim_seriald/vmhud_bled event-driven wakeups are active, only re-poll /tmp/*
         // every 2 s in steady state for staleness expiry (75% fewer file syscalls);
         // any real change wakes us immediately via ipc_woke (<1 ms).
         const int64_t poll_interval_ms =
@@ -1052,9 +993,9 @@ void *sender_main(void *)
         const bool should_poll_files =
             ipc_woke || (last_file_poll_ms == 0) ||
             ((now_ms - last_file_poll_ms) >= poll_interval_ms);
+        ipc_woke = false;
 
         if (should_poll_files) {
-            last_ipc_seq = cur_ipc_seq;
             last_file_poll_ms = now_ms;
             cached_splim = read_splim();
             cached_over = (cached_splim != 0 && read_over());
@@ -1067,8 +1008,6 @@ void *sender_main(void *)
 
         uint16_t splim = cached_splim;
         bool splim_changed = (splim != prev_splim);
-        // [OVERSPEED] Keep the posted speed limit steady on the HUD and display
-        // "QUÁ TỐC" on the street-name strip while overspeeding.
         const bool over = cached_over;
         const bool over_changed = (over != prev_over);
         const uint16_t painted = splim;
@@ -1090,7 +1029,7 @@ void *sender_main(void *)
             cached_has_vmnav = false;
             cached_has_vmlane = false;
             std::memset(cached_vmlane, 0, sizeof(cached_vmlane));
-            if (send_clear(sync_bit)) {
+            if (send_clear(sync_bit, render_cache)) {
                 g_have_guidance.store(false, std::memory_order_relaxed);
                 prev           = {};
                 prev_splim     = 0;
@@ -1100,7 +1039,6 @@ void *sender_main(void *)
                 nav_request_reset();
             }
         } else {
-            // Advance the 10-second upcoming speed-limit alert controller.
             const hud_next_splim::IncomingAlert &inc_alert = cached_inc_alert;
             const bool has_inc = cached_has_inc;
             bool cp_guiding = g_have_guidance.load(std::memory_order_acquire);
@@ -1129,16 +1067,11 @@ void *sender_main(void *)
             }
 
             if (ns.active) {
-                // 10-second upcoming speed-limit alert owns the HUD.
-                // Queue any incoming CarPlay nav updates (latest-wins in g_snapshot)
-                // without interrupting the banner and without busy-spinning g_cv.wait().
                 if (s2 != last_processed) {
                     last_processed = s2;
                     next_ctrl.on_nav_update();
                 }
-                const uint32_t cur_tick = g_splim_tick.load(std::memory_order_relaxed);
-                const bool tick_woke = (cur_tick != last_tick);
-                if (ns.changed || over_changed || (over && splim_changed) || tick_woke) {
+                if (ns.changed || over_changed || (over && splim_changed) || keepalive_due) {
                     NaviSnapshot alert_snap;
                     make_next_splim_snap(next_ctrl.dist_m(), alert_snap);
                     const uint16_t eff_splim = over ? splim : next_ctrl.limit();
@@ -1153,7 +1086,7 @@ void *sender_main(void *)
                     if (send_one(alert_snap, prev, sync_bit,
                                  /*splim=*/eff_splim,
                                  /*splim_changed=*/ns.changed || over_changed || (eff_splim != prev_splim),
-                                 /*force=*/true)) {
+                                 /*force=*/true, render_cache)) {
                         prev            = alert_snap;
                         prev_splim      = eff_splim;
                         prev_over       = over;
@@ -1162,8 +1095,6 @@ void *sender_main(void *)
                     }
                 }
             } else if (run_nav_clear) {
-                // CarPlay iAP2 TBT turned off (TurnByTurnEntity != CARPLAY). If VietMap
-                // BLE nav is active, hand the HUD straight over to VietMap without wiping.
                 NaviSnapshot vmnav_snap;
                 if (read_vmnav(vmnav_snap)) {
                     cached_vmnav = vmnav_snap;
@@ -1180,7 +1111,8 @@ void *sender_main(void *)
                     }
                     LOGD("hud: CarPlay iAP2 TBT off -> keeping VietMap BLE nav");
                     if (send_one(vmnav_snap, prev, sync_bit, painted,
-                                 splim_changed || over_changed || pending_restore, /*force=*/true)) {
+                                 splim_changed || over_changed || pending_restore,
+                                 /*force=*/true, render_cache)) {
                         prev            = vmnav_snap;
                         prev_splim      = splim;
                         prev_over       = over;
@@ -1195,14 +1127,14 @@ void *sender_main(void *)
                             apply_overspeed_snap(idle_snap);
                         }
                         if (send_one(idle_snap, prev, sync_bit, painted,
-                                     /*splim_changed=*/true, /*force=*/true)) {
+                                     /*splim_changed=*/true, /*force=*/true, render_cache)) {
                             prev            = idle_snap;
                             prev_splim      = splim;
                             prev_over       = over;
                             prev_vmnav      = false;
                             pending_restore = false;
                         }
-                    } else if (send_clear(sync_bit)) {
+                    } else if (send_clear(sync_bit, render_cache)) {
                         prev            = {};
                         prev_splim      = 0;
                         prev_over       = false;
@@ -1211,8 +1143,6 @@ void *sender_main(void *)
                     }
                 }
             } else {
-                // Only use /tmp/vmnav when CarPlay iAP2 is NOT actively guiding (zero overhead
-                // during Apple Maps / Google Maps turns).
                 const bool using_vmnav = (!cp_guiding && cached_has_vmnav);
                 NaviSnapshot curSnap =
                     cp_guiding  ? snap :
@@ -1238,7 +1168,7 @@ void *sender_main(void *)
                 if (pending_restore && !cp_guiding && !using_vmnav) {
                     if (libpatch_config::carplay_speed_limit() && splim > 0) {
                         if (send_one(curSnap, prev, sync_bit, painted,
-                                     /*splim_changed=*/true, /*force=*/true)) {
+                                     /*splim_changed=*/true, /*force=*/true, render_cache)) {
                             prev            = curSnap;
                             prev_splim      = splim;
                             prev_over       = over;
@@ -1246,7 +1176,7 @@ void *sender_main(void *)
                             last_processed  = s2;
                             pending_restore = false;
                         }
-                    } else if (send_clear(sync_bit)) {
+                    } else if (send_clear(sync_bit, render_cache)) {
                         prev            = {};
                         prev_splim      = 0;
                         prev_over       = false;
@@ -1259,7 +1189,7 @@ void *sender_main(void *)
                          static_cast<unsigned>(splim));
                     if (libpatch_config::carplay_speed_limit() && splim > 0) {
                         if (send_one(curSnap, prev, sync_bit, painted,
-                                     /*splim_changed=*/true, /*force=*/true)) {
+                                     /*splim_changed=*/true, /*force=*/true, render_cache)) {
                             prev            = curSnap;
                             prev_splim      = splim;
                             prev_over       = over;
@@ -1267,7 +1197,7 @@ void *sender_main(void *)
                             last_processed  = s2;
                             pending_restore = false;
                         }
-                    } else if (send_clear(sync_bit)) {
+                    } else if (send_clear(sync_bit, render_cache)) {
                         prev            = {};
                         prev_splim      = 0;
                         prev_over       = false;
@@ -1277,7 +1207,7 @@ void *sender_main(void *)
                     }
                 } else if (pending_restore || over_changed || s2 != last_processed || splim_changed || vmnav_changed) {
                     if (!cp_guiding && !using_vmnav && splim == 0) {
-                        if (send_clear(sync_bit)) {
+                        if (send_clear(sync_bit, render_cache)) {
                             prev            = {};
                             prev_splim      = 0;
                             prev_over       = false;
@@ -1287,7 +1217,7 @@ void *sender_main(void *)
                         }
                     } else if (send_one(curSnap, prev, sync_bit, painted,
                                         splim_changed || over_changed || pending_restore,
-                                        /*force=*/pending_restore || over_changed)) {
+                                        /*force=*/pending_restore || over_changed, render_cache)) {
                         prev            = curSnap;
                         prev_splim      = splim;
                         prev_over       = over;
@@ -1295,30 +1225,71 @@ void *sender_main(void *)
                         last_processed  = s2;
                         pending_restore = false;
                     }
-                } else if ((cp_guiding || using_vmnav || prev_splim != 0) &&
-                           g_splim_tick.load(std::memory_order_relaxed) != last_tick) {
-                    // [KEEPALIVE] 500 ms ticker woke us with no change -> re-assert the
-                    // last frame so the cluster ECU doesn't age out the maneuver OR
-                    // the speed-limit (native re-asserts ~2Hz).
-                    send_one(prev, prev, sync_bit, painted, false, /*force=*/true);
+                } else if ((cp_guiding || using_vmnav || prev_splim != 0) && keepalive_due) {
+                    send_one(prev, prev, sync_bit, painted, false, /*force=*/true, render_cache);
                 }
             }
         }
+        keepalive_due = false;
 
-        // Predicated wait — wake on stop, snapshot change, clear request,
-        // event-driven splim_seriald wakeup (<1 ms), or 2Hz keepalive tick.
-        // Plain wait() (no timeout/clock): wait_for would pull
-        // std::chrono::steady_clock::now@GLIBCXX_3.4.19 the CMU lacks.
-        last_tick = g_splim_tick.load(std::memory_order_relaxed);
-        std::unique_lock<std::mutex> lk(g_cv_mu);
-        g_cv.wait(lk, [&]() {
-            return g_stop.load(std::memory_order_relaxed) ||
-                   g_clear_req.load(std::memory_order_acquire) ||
-                   g_fullclear_req.load(std::memory_order_acquire) ||
-                   g_seq.load(std::memory_order_acquire) != last_processed ||
-                   g_splim_ipc_seq.load(std::memory_order_acquire) != last_ipc_seq ||
-                   g_splim_tick.load(std::memory_order_relaxed) != last_tick;
-        });
+        if (g_stop.load(std::memory_order_relaxed)) break;
+
+        // If another CarPlay snapshot/clear arrived while sending, don't block.
+        const bool work_pending =
+            g_clear_req.load(std::memory_order_acquire) ||
+            g_fullclear_req.load(std::memory_order_acquire) ||
+            (g_seq.load(std::memory_order_acquire) != last_processed);
+
+        int wait_ms = 0;
+        if (!work_pending) {
+            const int64_t tnow = mono_ms();
+            int64_t rem = next_keepalive_ms - tnow;
+            if (rem < 0) rem = 0;
+            if (rem > 500) rem = 500;
+            wait_ms = static_cast<int>(rem);
+        }
+
+        struct pollfd pfds[2];
+        int nfds = 0;
+        int pipe_idx = -1;
+        int sock_idx = -1;
+        if (g_wake_pipe[0] >= 0) {
+            pipe_idx = nfds;
+            pfds[nfds].fd = g_wake_pipe[0];
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            ++nfds;
+        }
+        if (wake_fd >= 0) {
+            sock_idx = nfds;
+            pfds[nfds].fd = wake_fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            ++nfds;
+        }
+
+        int pr = 0;
+        if (nfds > 0) {
+            pr = ::poll(pfds, static_cast<nfds_t>(nfds), wait_ms);
+            if (pr > 0) {
+                if (pipe_idx >= 0 && (pfds[pipe_idx].revents & POLLIN)) {
+                    drain_wake_pipe(g_wake_pipe[0]);
+                }
+                if (sock_idx >= 0 && (pfds[sock_idx].revents & POLLIN)) {
+                    if (drain_wake_socket(wake_fd)) {
+                        ipc_woke = true;
+                    }
+                }
+            }
+        } else if (wait_ms > 0) {
+            usleep(static_cast<useconds_t>(wait_ms) * 1000u);
+        }
+
+        const int64_t after_ms = mono_ms();
+        if (after_ms >= next_keepalive_ms || (nfds > 0 && pr == 0 && !work_pending)) {
+            keepalive_due = true;
+            next_keepalive_ms = after_ms + 500LL;
+        }
       } catch (...) {
         // [STABILITY] Swallow everything: a thrown exception escaping this thread
         // aborts jciCARPLAY (-> reboot). Log, brief back-off, keep looping.
@@ -1327,12 +1298,10 @@ void *sender_main(void *)
       }
     }
 
-    // Wind down: stop producers from mattering, join the ticker, clear + free.
+    // Wind down: stop producers from mattering, close wake socket, clear + free.
     g_active.store(false, std::memory_order_release);
-    if (g_splim_ticker_up) {
-        pthread_join(g_splim_ticker_thread, nullptr);
-        g_splim_ticker_up     = false;
-        g_splim_ticker_thread = 0;
+    if (wake_fd >= 0) {
+        ::close(wake_fd);
     }
     sender_teardown();
     LOGD("hud sender: thread exiting cleanly");
@@ -1354,15 +1323,30 @@ void hud_send_start(void)
         LOGD("hud_send_start: already running");
         return;
     }
-    // Keep session start cheap: spawn the sender thread and return
-    // immediately. ALL D-Bus work (connect, HUD-presence probe, bus attach)
-    // happens on that thread (sender_setup). If the HUD is absent the thread
-    // just keeps draining snapshots with sends gated off.
+    if (::pipe(g_wake_pipe) != 0) {
+        LOGC("hud_send_start: failed to create wakeup pipe errno=%d", errno);
+        g_wake_pipe[0] = -1;
+        g_wake_pipe[1] = -1;
+        return;
+    }
+    for (int i = 0; i < 2; ++i) {
+        int fl = ::fcntl(g_wake_pipe[i], F_GETFL, 0);
+        if (fl >= 0) (void)::fcntl(g_wake_pipe[i], F_SETFL, fl | O_NONBLOCK);
+        int fdfl = ::fcntl(g_wake_pipe[i], F_GETFD, 0);
+        if (fdfl >= 0) (void)::fcntl(g_wake_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+    }
+    g_wake_write_fd.store(g_wake_pipe[1], std::memory_order_release);
+
     g_stop.store(false, std::memory_order_release);
     g_active.store(false, std::memory_order_release);
 
     if (preload_thread_create(&g_sender_thread, sender_main, nullptr) != 0) {
         LOGC("hud_send_start: failed to spawn sender thread");
+        g_wake_write_fd.store(-1, std::memory_order_release);
+        ::close(g_wake_pipe[0]);
+        ::close(g_wake_pipe[1]);
+        g_wake_pipe[0] = -1;
+        g_wake_pipe[1] = -1;
         return;
     }
     g_sender_thread_up = true;
@@ -1373,19 +1357,17 @@ void hud_send_stop(void)
 {
     if (!g_sender_thread_up) return;
 
-    // Signal stop + wake the sender from its cv wait under g_cv_mu so we can
-    // never lose the wakeup and deadlock pthread_join.
-    {
-        std::lock_guard<std::mutex> lk(g_cv_mu);
-        g_stop.store(true, std::memory_order_release);
-        g_have_guidance.store(false, std::memory_order_relaxed);
-    }
-    g_cv.notify_all();
+    g_stop.store(true, std::memory_order_release);
+    g_have_guidance.store(false, std::memory_order_relaxed);
+    wake_sender();
 
     pthread_join(g_sender_thread, nullptr);
     g_sender_thread_up = false;
     g_sender_thread    = 0;
     g_active.store(false, std::memory_order_release);
+    g_wake_write_fd.store(-1, std::memory_order_release);
+    if (g_wake_pipe[0] >= 0) { ::close(g_wake_pipe[0]); g_wake_pipe[0] = -1; }
+    if (g_wake_pipe[1] >= 0) { ::close(g_wake_pipe[1]); g_wake_pipe[1] = -1; }
     LOGD("hud_send_stop: sender thread stopped, OEM D-Bus released");
 }
 

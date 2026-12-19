@@ -527,7 +527,7 @@ int main(int argc, char **argv) {
   fprintf(stderr, "[VMHUD-BLE] ADVERTISING VIETMAP-HUD-H50 on %s\n", ttyLePath);
 
   while (!g_stop) {
-    const int pollMs = hci.isConnected() ? 200 : 1000;
+    const int pollMs = engine.nextPollTimeoutMs(vmhud_ble::monotonicMs());
     if (!hci.pollOnce(pollMs)) {
       bledLogf(1, "LE transport lost on %s", ttyLePath);
       break;

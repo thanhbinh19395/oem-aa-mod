@@ -397,6 +397,27 @@ int main()
         CHECK_EQ_S(g_last_turn_road, "Đích đến", "Arrive fallback label");
     }
 
+    // --- Test 19: Multi-maneuver mtype=0 burst fast-path preserves idx=0 ---
+    {
+        printf("\n=== Test 19: Multi-maneuver mtype=0 burst fast-path ===\n");
+        nav_request_reset();
+        auto m0 = make_maneuver(0, 0, "Rẽ trái vào Võ Văn Ngân", "Võ Văn Ngân");
+        auto m1 = make_maneuver(1, 0, "Rẽ phải vào Phạm Văn Đồng", "Phạm Văn Đồng");
+        auto m2 = make_maneuver(2, 0, "Quay đầu", "Xa Lộ Hà Nội");
+        nav_on_devmgr_msg(m0.data(), m0.size());
+        nav_on_devmgr_msg(m1.data(), m1.size());
+        nav_on_devmgr_msg(m2.data(), m2.size());
+        CHECK_EQ_U(g_last_turn_event, 4, "mtype=0 idx=0 stays EV_TURN");
+        CHECK_EQ_U(g_last_turn_side, 1, "mtype=0 idx=0 stays SIDE_LEFT");
+        CHECK_EQ_S(g_last_turn_road, "Võ Văn Ngân", "mtype=0 idx=0 road preserved");
+
+        // Next burst starting at idx=0 updates normally
+        auto m0b = make_maneuver(0, 0, "Rẽ phải vào Lê Văn Việt", "Lê Văn Việt");
+        nav_on_devmgr_msg(m0b.data(), m0b.size());
+        CHECK_EQ_U(g_last_turn_side, 2, "new mtype=0 burst updates to SIDE_RIGHT");
+        CHECK_EQ_S(g_last_turn_road, "Lê Văn Việt", "new mtype=0 burst updates road");
+    }
+
     if (g_fail) {
         printf("\nTEST SUITE FAILED\n");
         return 1;
