@@ -479,6 +479,13 @@ static inline void copy_cstr(char *dst, size_t cap, const char *src)
     dst[n] = '\0';
 }
 
+static bool has_visible_road(const char *s)
+{
+    if (!s) return false;
+    while (*s == ' ' || *s == '\t') ++s;
+    return *s != '\0';
+}
+
 // Build the HUD snapshot shown during the 10-second upcoming speed-limit alert.
 // Uses HUD_STRAIGHT so the Mazda cluster keeps the street-name strip visible
 // (nextManeuverInfo == 0 hides guidancePointName on Mazda HUD).
@@ -557,7 +564,9 @@ bool send_one(const NaviSnapshot &cur,
               uint16_t            splim,
               bool                splim_changed,
               bool                force,
-              HudRenderCache     &cache)
+              HudRenderCache     &cache,
+              bool                force_sync_bump = false,
+              bool               *maneuver_changed_out = nullptr)
 {
     // HUD reported absent by GetHUDStatus — drain the snapshot but emit
     // nothing (producers keep updating it regardless).
@@ -574,6 +583,7 @@ bool send_one(const NaviSnapshot &cur,
                             cur.turn_side   != prev.turn_side   ||
                             cur.turn_number != prev.turn_number ||
                             lanes_changed;
+    if (maneuver_changed_out) *maneuver_changed_out = maneuver_changed;
     bool distance_changed = maneuver_changed ||
                             cur.distance_dec  != prev.distance_dec  ||
                             cur.distance_unit != prev.distance_unit ||
@@ -582,10 +592,10 @@ bool send_one(const NaviSnapshot &cur,
     // [KEEPALIVE] `force` = periodic re-assert (re-send the same frame so the
     // cluster ECU doesn't age out the maneuver). Skip only if nothing changed
     // AND this is not a forced re-assert.
-    if (!maneuver_changed && !distance_changed && !splim_changed && !force)
+    if (!maneuver_changed && !distance_changed && !splim_changed && !force && !force_sync_bump)
         return true;  // nothing to send = OK (not a failure)
 
-    const bool need_send = (distance_changed || splim_changed || force);
+    const bool need_send = (distance_changed || splim_changed || force || force_sync_bump);
     if (!need_send) return true;
 
     // Plain-C OEM wire structs (zero heap alloc on every 2 Hz keepalive push).
@@ -597,7 +607,7 @@ bool send_one(const NaviSnapshot &cur,
         !cache.valid || maneuver_changed || (cur.turn_angle != prev.turn_angle) ||
         (cache.dbg_hijacked && !debug_now);
 
-    if (maneuver_changed) {
+    if (maneuver_changed || force_sync_bump) {
         // Per reference: bump 1..7 cyclically so cluster refreshes street-name page.
         sync_bit = static_cast<uint8_t>((sync_bit % 7) + 1);
     }
@@ -715,7 +725,7 @@ bool send_one(const NaviSnapshot &cur,
         return false;
     }
 
-    if (lanes_changed || (force && cache.has_lanes)) {
+    if (lanes_changed || ((force || force_sync_bump) && cache.has_lanes)) {
         const uint8_t *lane_data  = cache.wire_lanes;
         const uint32_t lane_count = sizeof(cache.wire_lanes);
         int lrc = VBS_NAVI_SetRecommLaneReq(g_conn, &lane_data, &lane_count,
@@ -1026,6 +1036,8 @@ void *sender_main(void *)
     bool           ipc_binary_active = false;
     VmhudIpcInbox  ipc_inbox = {};
     int64_t        last_ipc_pkt_ms = 0;
+    constexpr int64_t kRoadRebumpDelayMs = 2000LL;
+    int64_t        road_rebump_due_ms = 0;
     bool           keepalive_due = false;
     int64_t        next_keepalive_ms = mono_ms() + 500LL;
     int64_t        last_file_poll_ms = 0;
@@ -1133,6 +1145,7 @@ void *sender_main(void *)
             LOGD("hud: CarPlay session gone -> full HUD wipe (incl sign)");
             next_ctrl.on_full_clear();
             pending_restore = false;
+            road_rebump_due_ms = 0;
             ipc_binary_active = false;
             last_file_poll_ms = 0;
             cached_splim = 0;
@@ -1154,6 +1167,7 @@ void *sender_main(void *)
             const hud_next_splim::IncomingAlert &inc_alert = cached_inc_alert;
             const bool has_inc = cached_has_inc;
             bool cp_guiding = g_have_guidance.load(std::memory_order_acquire);
+            const bool was_cp_guiding = cp_guiding;
 
             if (nav_req) {
                 g_have_guidance.store(false, std::memory_order_relaxed);
@@ -1179,6 +1193,7 @@ void *sender_main(void *)
             }
 
             if (ns.active) {
+                road_rebump_due_ms = 0;
                 if (s2 != last_processed) {
                     last_processed = s2;
                     next_ctrl.on_nav_update();
@@ -1231,17 +1246,35 @@ void *sender_main(void *)
                     if (over) {
                         apply_overspeed_snap(vmnav_snap);
                     }
-                    LOGD("hud: CarPlay iAP2 TBT off -> keeping VietMap BLE nav");
-                    if (send_one(vmnav_snap, prev, sync_bit, painted,
-                                 splim_changed || over_changed || pending_restore,
-                                 /*force=*/true, render_cache)) {
-                        prev            = vmnav_snap;
-                        prev_splim      = splim;
-                        prev_over       = over;
-                        prev_vmnav      = true;
-                        pending_restore = false;
+                    const bool handover_needed =
+                        was_cp_guiding || !prev_vmnav || splim_changed || over_changed || pending_restore ||
+                        vmnav_snap.direct_icon   != prev.direct_icon   ||
+                        vmnav_snap.distance_dec  != prev.distance_dec  ||
+                        vmnav_snap.distance_unit != prev.distance_unit ||
+                        std::memcmp(vmnav_snap.lanes, prev.lanes, sizeof(prev.lanes)) != 0 ||
+                        std::strncmp(vmnav_snap.road_name, prev.road_name, sizeof(prev.road_name)) != 0;
+                    if (handover_needed) {
+                        LOGD("hud: CarPlay iAP2 TBT off -> keeping VietMap BLE nav");
+                        bool maneuver_changed = false;
+                        if (send_one(vmnav_snap, prev, sync_bit, painted,
+                                     splim_changed || over_changed || pending_restore,
+                                     /*force=*/true, render_cache,
+                                     /*force_sync_bump=*/false, &maneuver_changed)) {
+                            prev            = vmnav_snap;
+                            prev_splim      = splim;
+                            prev_over       = over;
+                            prev_vmnav      = true;
+                            pending_restore = false;
+                            if (maneuver_changed) {
+                                road_rebump_due_ms =
+                                    (render_cache.icon != 0 && has_visible_road(render_cache.folded_road))
+                                        ? (now_ms + kRoadRebumpDelayMs)
+                                        : 0;
+                            }
+                        }
                     }
                 } else {
+                    road_rebump_due_ms = 0;
                     LOGD("hud: CarPlay TBT off (still connected) -> maneuver off, keep sign");
                     if (libpatch_config::carplay_speed_limit() && splim > 0) {
                         NaviSnapshot idle_snap = kBlankSnap;
@@ -1286,8 +1319,11 @@ void *sender_main(void *)
                        curSnap.distance_unit != prev.distance_unit ||
                        std::memcmp(curSnap.lanes, prev.lanes, sizeof(prev.lanes)) != 0 ||
                        std::strncmp(curSnap.road_name, prev.road_name, sizeof(prev.road_name)) != 0)));
+                const bool rebump_now =
+                    (road_rebump_due_ms != 0 && now_ms >= road_rebump_due_ms && (cp_guiding || using_vmnav));
 
                 if (pending_restore && !cp_guiding && !using_vmnav) {
+                    road_rebump_due_ms = 0;
                     if (libpatch_config::carplay_speed_limit() && splim > 0) {
                         if (send_one(curSnap, prev, sync_bit, painted,
                                      /*splim_changed=*/true, /*force=*/true, render_cache)) {
@@ -1307,6 +1343,7 @@ void *sender_main(void *)
                         pending_restore = false;
                     }
                 } else if (vmnav_ended) {
+                    road_rebump_due_ms = 0;
                     LOGD("hud: VietMap BLE nav ended -> maneuver off (splim=%u)",
                          static_cast<unsigned>(splim));
                     if (libpatch_config::carplay_speed_limit() && splim > 0) {
@@ -1329,6 +1366,7 @@ void *sender_main(void *)
                     }
                 } else if (pending_restore || over_changed || s2 != last_processed || splim_changed || vmnav_changed) {
                     if (!cp_guiding && !using_vmnav && splim == 0) {
+                        road_rebump_due_ms = 0;
                         if (send_clear(sync_bit, render_cache)) {
                             prev            = {};
                             prev_splim      = 0;
@@ -1337,18 +1375,36 @@ void *sender_main(void *)
                             last_processed  = s2;
                             pending_restore = false;
                         }
-                    } else if (send_one(curSnap, prev, sync_bit, painted,
-                                        splim_changed || over_changed || pending_restore,
-                                        /*force=*/pending_restore || over_changed, render_cache)) {
-                        prev            = curSnap;
-                        prev_splim      = splim;
-                        prev_over       = over;
-                        prev_vmnav      = using_vmnav;
-                        last_processed  = s2;
-                        pending_restore = false;
+                    } else {
+                        bool maneuver_changed = false;
+                        if (send_one(curSnap, prev, sync_bit, painted,
+                                     splim_changed || over_changed || pending_restore,
+                                     /*force=*/pending_restore || over_changed || rebump_now,
+                                     render_cache, /*force_sync_bump=*/rebump_now,
+                                     &maneuver_changed)) {
+                            prev            = curSnap;
+                            prev_splim      = splim;
+                            prev_over       = over;
+                            prev_vmnav      = using_vmnav;
+                            last_processed  = s2;
+                            pending_restore = false;
+                            if (maneuver_changed) {
+                                road_rebump_due_ms =
+                                    (render_cache.icon != 0 && has_visible_road(render_cache.folded_road))
+                                        ? (now_ms + kRoadRebumpDelayMs)
+                                        : 0;
+                            } else if (rebump_now) {
+                                road_rebump_due_ms = 0;
+                            }
+                        }
                     }
-                } else if ((cp_guiding || using_vmnav || prev_splim != 0) && keepalive_due) {
-                    send_one(prev, prev, sync_bit, painted, false, /*force=*/true, render_cache);
+                } else if ((cp_guiding || using_vmnav || prev_splim != 0) && (keepalive_due || rebump_now)) {
+                    if (send_one(prev, prev, sync_bit, painted, false,
+                                 /*force=*/true, render_cache,
+                                 /*force_sync_bump=*/rebump_now) &&
+                        rebump_now) {
+                        road_rebump_due_ms = 0;
+                    }
                 }
             }
         }
