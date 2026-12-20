@@ -534,12 +534,17 @@ int main()
         CHECK_EQ_U(vmhud::quantizeApproachBucket(350), 500, "bucket 350 -> 500");
         CHECK_EQ_U(vmhud::quantizeApproachBucket(600), 501, "bucket 600 -> 501");
 
-        // Identical semantic state + 1 km/h GPS drift + overspeed flag change suppressed on CPH FFF9
+        // Identical semantic state + 1 km/h GPS drift suppressed on CPH FFF9
         vmhud::CphTelemetryState nextTick = st;
         nextTick.currentSpeed = 59;
-        nextTick.overspeed = true;
         CHECK(!vmhud::isCphSemanticChange(st, nextTick),
-              "1 km/h GPS drift & overspeed transition suppressed on CPH FFF9");
+              "1 km/h GPS drift suppressed on CPH FFF9");
+
+        // Overspeed transition triggers semantic change on CPH FFF9
+        vmhud::CphTelemetryState overTick = st;
+        overTick.overspeed = true;
+        CHECK(vmhud::isCphSemanticChange(st, overTick),
+              "overspeed transition triggers CPH semantic change");
 
         // Sub-bucket drift suppressed, bucket crossing triggers change
         nextTick.upcomingSpeedDistM = 210; // still 300m bucket

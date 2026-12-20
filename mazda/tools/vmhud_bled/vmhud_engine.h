@@ -35,6 +35,7 @@ struct EngineCallbacks {
   void (*clearLane)(void *ctx) = nullptr;
   void (*wakeHud)(void *ctx, char code) = nullptr;
   void (*setDebugMode)(void *ctx, int enabled) = nullptr;
+  void (*setOverTol)(void *ctx, uint8_t tolKmh) = nullptr;
   void (*disconnectAcl)(void *ctx) = nullptr;
   void (*startWakeBeacon)(void *ctx, uint32_t seed) = nullptr;
   void (*stopWakeBeacon)(void *ctx) = nullptr;
@@ -190,6 +191,38 @@ class VmhudEngine {
       if (logTx_.active && logTx_.waitingAck && seq == logTx_.expectedAck) {
         logTx_.waitingAck = false;
         sendNextLogChunk(nowMs);
+      }
+    } else if (op == 0x06u && len >= 2u) {
+      const uint8_t tol = (data[1] <= 20u) ? data[1] : 20u;
+      overTol_ = tol;
+      if (cb_.setOverTol) cb_.setOverTol(cb_.ctx, tol);
+      if (cb_.onLog) {
+        char lbuf[48];
+        snprintf(lbuf, sizeof(lbuf), "CPH over_tol=%u", static_cast<unsigned>(tol));
+        cb_.onLog(cb_.ctx, 0, lbuf);
+      }
+    }
+  }
+
+  void setOverTol(uint8_t tolKmh) {
+    overTol_ = (tolKmh <= 20u) ? tolKmh : 20u;
+  }
+
+  // state: -1 = CAN inactive/fallback to GPS, 0 = CAN ok, 1 = CAN overspeed
+  void onCanOverspeed(int8_t state, uint64_t nowMs) {
+    if (state < 0) {
+      canOverActive_ = false;
+      canOverspeed_ = false;
+    } else {
+      canOverActive_ = true;
+      canOverspeed_ = (state != 0);
+    }
+    refreshCphCharacteristic(nowMs);
+    if (subCph_ &&
+        (cphForceNotify_ || vmhud::isCphSemanticChange(lastCphNotified_, lastCphBuilt_))) {
+      if (gatt_.notifyCphTelemetry(lastCphWire_, lastCphWireLen_)) {
+        lastCphNotified_ = lastCphBuilt_;
+        cphForceNotify_ = false;
       }
     }
   }
@@ -375,7 +408,7 @@ class VmhudEngine {
         hudOverspeed_ = false;
         if (lastEmittedOver_) emitOver(false, nowMs, true);
       }
-      hudOverspeed_ = speedFresh ? vmhud::evaluateOverspeed(lim, curSpd, hudOverspeed_) : false;
+      hudOverspeed_ = speedFresh ? vmhud::evaluateOverspeed(lim, curSpd, hudOverspeed_, overTol_) : false;
       if (hudOverspeed_ != lastEmittedOver_ ||
           (hudOverspeed_ && elapsedSince(nowMs, lastOverEmitMs_) >= kNavRefreshMs)) {
         emitOver(hudOverspeed_, nowMs, hudOverspeed_ != lastEmittedOver_);
@@ -923,7 +956,7 @@ class VmhudEngine {
     st.cmuDebugEnabled = debugEnabled_;
 
     if (vmActive) {
-      st.overspeed = false;
+      st.overspeed = canOverActive_ ? canOverspeed_ : hudOverspeed_;
       st.navActive = navGuiding_;
       st.postedSpeedLimit = (postedLimit_ >= 5u && postedLimit_ <= 200u) ? postedLimit_ : 0u;
       st.currentSpeed = 0;
@@ -1293,6 +1326,10 @@ class VmhudEngine {
   bool hudOverspeed_ = false;
   bool lastEmittedOver_ = false;
   uint64_t lastOverEmitMs_ = 0;
+
+  uint8_t overTol_ = 0;
+  bool canOverActive_ = false;
+  bool canOverspeed_ = false;
 
   uint32_t nextAlertId_ = 1;
   uint8_t latchedNextLimit_ = 0;

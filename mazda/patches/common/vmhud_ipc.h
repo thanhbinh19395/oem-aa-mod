@@ -39,7 +39,8 @@ typedef struct VmhudIpcPacket {
     uint32_t nav_dist_m;    /* 0..999000 m */
     uint32_t next_id;       /* monotonic alert id (>= 1 when NEXT set) */
     uint8_t  next_limit;    /* 0 or 5..200 km/h */
-    uint8_t  reserved0[3];  /* explicit alignment padding */
+    uint8_t  over_tol;      /* overspeed tolerance 0..20 km/h (default 0) */
+    uint8_t  reserved0[2];  /* explicit alignment padding */
     uint32_t next_dist_m;   /* 0..999000 m */
     uint8_t  lanes[8];      /* OEM lane codes 0..70 */
     uint8_t  road_len;      /* 0..VMHUD_IPC_MAX_ROAD */
@@ -102,6 +103,7 @@ static inline int vmhud_ipc_validate(const void *buf, size_t len)
     if (p->nav_icon > 60u) return 0;
     if (p->nav_dist_m > 999000u) return 0;
     if (p->next_limit != 0u && (p->next_limit < 5u || p->next_limit > 200u)) return 0;
+    if (p->over_tol > 20u) return 0;
     if (p->next_dist_m > 999000u) return 0;
     for (i = 0u; i < 8u; ++i) {
         if (p->lanes[i] > 70u) return 0;

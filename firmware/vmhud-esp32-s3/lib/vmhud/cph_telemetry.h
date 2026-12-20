@@ -205,10 +205,11 @@ inline bool decodeCphFrame(const uint8_t *buf, size_t len, CphTelemetryState &ou
 }
 
 // Returns true when two states differ in any CarPlay-visible semantic property
-// (ignoring raw 1 km/h GPS speed drift, overspeed, and sub-bucket meter ticks).
+// (ignoring raw 1 km/h GPS speed drift and sub-bucket meter ticks).
 inline bool isCphSemanticChange(const CphTelemetryState &prev,
                                 const CphTelemetryState &curr) {
   if (prev.vietmapConnected   != curr.vietmapConnected)   return true;
+  if (prev.overspeed          != curr.overspeed)          return true;
   if (prev.cmuConnected       != curr.cmuConnected)       return true;
   if (prev.cmuDebugEnabled    != curr.cmuDebugEnabled)    return true;
   if (prev.postedSpeedLimit   != curr.postedSpeedLimit)   return true;

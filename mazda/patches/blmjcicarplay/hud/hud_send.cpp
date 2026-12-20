@@ -40,6 +40,7 @@
 #include "hud_send.h"
 #include "next_splim_policy.h"            // 10s "Tốc độ tiếp theo" alert + nav queue
 #include "../oem/libjcivbsnaviclient.h"   // OEM transport (libjcidbus + VBS_NAVI_*)
+#include "../oem/libjcivbsvdtclient.h"    // CAN vehicle speed (Veh_V_ActlEng)
 #include "common/config.h"                // runtime libpatch.conf (carplay_* keys)
 #include "common/oem_lane_glyph.h"        // OEM lane code -> cluster glyph (Table A/B)
 #include "common/thread_util.h"           // preload_thread_create (256 KiB bounded stack)
@@ -101,6 +102,9 @@ constexpr const char *kBusName = "com.jci.carplay.hud";
 // Abstract AF_UNIX SOCK_DGRAM endpoint signaled by splim_seriald on any
 // SPLIM / OVER / NEXTSPLIM / NAV change for <1 ms HUD wakeup.
 constexpr const char *kHudWakeSockName = "vmhud_hud";
+// Abstract AF_UNIX SOCK_DGRAM endpoint on vmhud_bled receiving 1-byte CAN
+// overspeed transitions ('O' = over, 'o' = ok, 'C' = CAN inactive/clear).
+constexpr const char *kCanOverSockName = "vmhud_can";
 #endif
 
 // === Mazda HUD turn-icon enum =================================
@@ -253,6 +257,11 @@ void *g_conn = nullptr;
 // (replaces the old synchronous probe + background re-probe). The cost is a
 // few harmless frames on a no-HUD car until the reply lands.
 std::atomic<bool> g_hud_absent{false};
+
+// === Mazda CAN vehicle speed state (libjcivbsvdtclient) =======
+std::atomic<uint16_t> g_can_speed_kmh{0};
+std::atomic<int64_t>  g_can_speed_ms{0};
+std::atomic<bool>     g_splim_active{false};
 
 pthread_t g_sender_thread       = 0;
 bool      g_sender_thread_up    = false;
@@ -532,6 +541,67 @@ inline void wake_sender()
         const char b = 'W';
         (void)::write(fd, &b, 1);
     }
+}
+
+// VBS_VDT_Veh_V_ActlEng CAN signal callback (0.01 km/h per LSB, 0xFFFF invalid).
+extern "C" void hud_vdt_speed_cb(void *conn, uint16_t raw, void *user)
+{
+    (void)conn; (void)user;
+    if (raw == 0xFFFFu) return;
+
+    uint16_t kmh = static_cast<uint16_t>((static_cast<uint32_t>(raw) + 50u) / 100u);
+    if (kmh > 300u) kmh = 300u;
+
+    g_can_speed_ms.store(mono_ms(), std::memory_order_release);
+    const uint16_t prev = g_can_speed_kmh.exchange(kmh, std::memory_order_acq_rel);
+
+    static std::atomic<uint32_t> s_cb_count{0};
+    const uint32_t n = s_cb_count.fetch_add(1, std::memory_order_relaxed);
+    const uint16_t diff = (kmh >= prev) ? static_cast<uint16_t>(kmh - prev)
+                                        : static_cast<uint16_t>(prev - kmh);
+    if (__builtin_expect(libpatch_is_debug_enabled(), 0) && (n < 3u || diff >= 10u)) {
+        LOGD("can_speed: raw=%u -> %u km/h",
+             static_cast<unsigned>(raw), static_cast<unsigned>(kmh));
+    }
+
+    if (kmh != prev && g_splim_active.load(std::memory_order_relaxed)) {
+        wake_sender();
+    }
+}
+
+// Non-blocking 1-byte datagram to vmhud_bled (@vmhud_can) on CAN overspeed change.
+static void send_can_over_byte(char code)
+{
+#ifdef __linux__
+    static int s_can_fd = -1;
+    if (s_can_fd < 0) {
+        int fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (fd < 0) return;
+        int fl = ::fcntl(fd, F_GETFL, 0);
+        if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        int fdfl = ::fcntl(fd, F_GETFD, 0);
+        if (fdfl >= 0) (void)::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
+        s_can_fd = fd;
+    }
+
+    struct sockaddr_un addr;
+    std::memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    const size_t name_len = std::strlen(kCanOverSockName);
+    addr.sun_path[0] = '\0';
+    std::memcpy(addr.sun_path + 1, kCanOverSockName, name_len);
+    const socklen_t addr_len =
+        static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1 + name_len);
+#ifdef MSG_NOSIGNAL
+    const int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+#else
+    const int flags = MSG_DONTWAIT;
+#endif
+    (void)::sendto(s_can_fd, &code, 1, flags,
+                   reinterpret_cast<const struct sockaddr *>(&addr), addr_len);
+#else
+    (void)code;
+#endif
 }
 
 struct HudRenderCache {
@@ -816,6 +886,9 @@ bool sender_setup()
 
     VBS_NAVI_GetHUDStatus(g_conn, reinterpret_cast<void *>(&hud_status_cb), nullptr);
     LOGD("hud sender: HUD-status probe sent (sending enabled, fail-open)");
+
+    int vrc = VBS_VDT_Veh_V_ActlEng_enable(g_conn, 1, &hud_vdt_speed_cb, nullptr);
+    LOGD("hud sender: VDT Veh_V_ActlEng subscribe rc=%d", vrc);
     return true;
 }
 
@@ -842,6 +915,7 @@ void sender_teardown()
         usleep(50 * 1000);   // let the worker flush the clear before we stop it
     }
 
+    (void)VBS_VDT_Veh_V_ActlEng_enable(g_conn, 0, nullptr, nullptr);
     JCIDBUS_worker_stop(g_conn);
     JCIDBUS_conn_disconnect(g_conn);
     JCIDBUS_conn_free(g_conn);
@@ -895,6 +969,7 @@ struct VmhudIpcInbox {
 static void apply_ipc_packet(const VmhudIpcPacket &p,
                              uint16_t &cached_splim,
                              bool &cached_over,
+                             uint8_t &cached_over_tol,
                              bool &cached_has_inc,
                              hud_next_splim::IncomingAlert &cached_inc_alert,
                              bool &cached_has_vmnav,
@@ -902,8 +977,9 @@ static void apply_ipc_packet(const VmhudIpcPacket &p,
                              bool &cached_has_vmlane,
                              uint8_t cached_vmlane[8])
 {
-    cached_splim = p.splim;
-    cached_over  = (cached_splim != 0u) && ((p.flags & VMHUD_IPC_FLAG_OVER) != 0u);
+    cached_splim    = p.splim;
+    cached_over     = (cached_splim != 0u) && ((p.flags & VMHUD_IPC_FLAG_OVER) != 0u);
+    cached_over_tol = (p.over_tol <= 20u) ? p.over_tol : 0u;
 
     if ((p.flags & VMHUD_IPC_FLAG_NEXT) != 0u &&
         p.next_id != 0u && p.next_limit >= 5u && p.next_limit <= 200u) {
@@ -1043,6 +1119,10 @@ void *sender_main(void *)
     int64_t        last_file_poll_ms = 0;
     uint16_t       cached_splim = 0;
     bool           cached_over = false;
+    uint8_t        cached_over_tol = 0;
+    bool           can_over_active = false;
+    bool           can_over = false;
+    char           last_sent_can_byte = 0;
     bool           cached_has_inc = false;
     hud_next_splim::IncomingAlert cached_inc_alert = {};
     bool           cached_has_vmnav = false;
@@ -1081,7 +1161,7 @@ void *sender_main(void *)
             ipc_inbox.legacy_wake = false;
             ipc_binary_active = true;
             last_ipc_pkt_ms = ipc_inbox.last_pkt_ms;
-            apply_ipc_packet(ipc_inbox.pkt, cached_splim, cached_over,
+            apply_ipc_packet(ipc_inbox.pkt, cached_splim, cached_over, cached_over_tol,
                              cached_has_inc, cached_inc_alert,
                              cached_has_vmnav, cached_vmnav,
                              cached_has_vmlane, cached_vmlane);
@@ -1131,7 +1211,33 @@ void *sender_main(void *)
 
         uint16_t splim = cached_splim;
         bool splim_changed = (splim != prev_splim);
-        const bool over = cached_over;
+        const bool splim_ok = (splim >= 5 && splim <= 200);
+        g_splim_active.store(splim_ok, std::memory_order_relaxed);
+
+        const int64_t can_ms = g_can_speed_ms.load(std::memory_order_acquire);
+        const bool can_fresh = (can_ms > 0) && ((now_ms - can_ms) <= 3000LL);
+        bool over = cached_over;
+        if (can_fresh && libpatch_config::carplay_speed_limit() && splim_ok) {
+            const uint16_t can_kmh = g_can_speed_kmh.load(std::memory_order_acquire);
+            can_over = can_over
+                ? (can_kmh > splim)
+                : (can_kmh > static_cast<uint16_t>(splim + cached_over_tol));
+            can_over_active = true;
+            over = can_over;
+            const char b = can_over ? 'O' : 'o';
+            if (b != last_sent_can_byte) {
+                send_can_over_byte(b);
+                last_sent_can_byte = b;
+            }
+        } else {
+            can_over = false;
+            if (can_over_active || last_sent_can_byte == 'O' || last_sent_can_byte == 'o') {
+                send_can_over_byte('C');
+                last_sent_can_byte = 'C';
+                can_over_active = false;
+            }
+            over = cached_over;
+        }
         const bool over_changed = (over != prev_over);
         const uint16_t painted = splim;
 
@@ -1150,6 +1256,13 @@ void *sender_main(void *)
             last_file_poll_ms = 0;
             cached_splim = 0;
             cached_over = false;
+            can_over = false;
+            if (can_over_active || last_sent_can_byte == 'O' || last_sent_can_byte == 'o') {
+                send_can_over_byte('C');
+                last_sent_can_byte = 'C';
+                can_over_active = false;
+            }
+            g_splim_active.store(false, std::memory_order_relaxed);
             cached_has_inc = false;
             cached_has_vmnav = false;
             cached_has_vmlane = false;

@@ -53,11 +53,16 @@ constexpr const char *kBootLogPath     = "/tmp/vmhud-ble/boot.log";
 constexpr size_t      kBledLogMax      = 32u * 1024u;
 constexpr const char *kLockPath        = "/tmp/vmhud_bled.lock";
 constexpr const char *kHudWakeSockName = "vmhud_hud";
+constexpr const char *kCanSockName     = "vmhud_can";
+constexpr const char *kOverTolPersistDir  = "/data_persist/vmhud-ble";
+constexpr const char *kOverTolPersistTmp  = "/data_persist/vmhud-ble/over_tol.tmp";
+constexpr const char *kOverTolPersistPath = "/data_persist/vmhud-ble/over_tol";
 constexpr const char *kDefaultTtyLe    = "/tmp/vmhud-ble/ttyLE";
 
 volatile sig_atomic_t g_stop = 0;
 int g_lockFd = -1;
 int g_wakeFd = -1;
+int g_canFd = -1;
 int g_logFd = -1;
 bool g_debugEnabled = false;
 
@@ -162,6 +167,69 @@ void closeWakeSocket() {
   if (g_wakeFd >= 0) {
     close(g_wakeFd);
     g_wakeFd = -1;
+  }
+}
+
+void initCanSocket() {
+  if (g_canFd >= 0) return;
+  int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+  if (fd < 0) return;
+  int fl = fcntl(fd, F_GETFL, 0);
+  if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+  (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+  struct sockaddr_un addr {};
+  addr.sun_family = AF_UNIX;
+  const size_t nameLen = strlen(kCanSockName);
+  addr.sun_path[0] = '\0';
+  memcpy(addr.sun_path + 1, kCanSockName, nameLen);
+  const socklen_t addrLen =
+      static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1u + nameLen);
+
+  if (bind(fd, reinterpret_cast<struct sockaddr *>(&addr), addrLen) != 0) {
+    bledLogf(1, "bind(@%s) failed: %s", kCanSockName, strerror(errno));
+    close(fd);
+    return;
+  }
+  g_canFd = fd;
+}
+
+void closeCanSocket() {
+  if (g_canFd >= 0) {
+    close(g_canFd);
+    g_canFd = -1;
+  }
+}
+
+uint8_t loadPersistedOverTol() {
+  int fd = open(kOverTolPersistPath, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return 0u;
+  char buf[16];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+  close(fd);
+  if (n <= 0) return 0u;
+  buf[n] = '\0';
+  char *end = nullptr;
+  long v = strtol(buf, &end, 10);
+  if (end == buf || v < 0L || v > 20L) return 0u;
+  return static_cast<uint8_t>(v);
+}
+
+void drainCanSocket(vmhud_ble::VmhudEngine &engine) {
+  if (g_canFd < 0) return;
+  char buf[64];
+  ssize_t n;
+  while ((n = recv(g_canFd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
+    const uint64_t nowMs = vmhud_ble::monotonicMs();
+    for (ssize_t i = 0; i < n; ++i) {
+      if (buf[i] == 'O') {
+        engine.onCanOverspeed(1, nowMs);
+      } else if (buf[i] == 'o') {
+        engine.onCanOverspeed(0, nowMs);
+      } else if (buf[i] == 'C') {
+        engine.onCanOverspeed(-1, nowMs);
+      }
+    }
   }
 }
 
@@ -466,6 +534,23 @@ void cbSetDebugMode(void *, int enabled) {
   }
 }
 
+void cbSetOverTol(void *ctx, uint8_t tol) {
+  const uint8_t clamped = (tol <= 20u) ? tol : 20u;
+  struct stat st {};
+  if (stat(kOverTolPersistDir, &st) == 0 && S_ISDIR(st.st_mode)) {
+    char buf[16];
+    int n = snprintf(buf, sizeof(buf), "%u\n", static_cast<unsigned>(clamped));
+    if (n > 0 && static_cast<size_t>(n) < sizeof(buf)) {
+      (void)atomicWriteFile(kOverTolPersistTmp, kOverTolPersistPath, buf, static_cast<size_t>(n));
+    }
+  }
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d) {
+    d->ipcState.over_tol = clamped;
+    (void)pushIpcSnapshot(d);
+  }
+}
+
 void cbDisconnectAcl(void *ctx) {
   auto *d = static_cast<DaemonCtx *>(ctx);
   if (d && d->hci && d->hci->isConnected()) {
@@ -605,6 +690,7 @@ int main(int argc, char **argv) {
   }
 
   initWakeSocket();
+  initCanSocket();
 
   // Auto-reset ephemeral HUD & debug flags on daemon start.
   cbClearSplim(nullptr);
@@ -622,11 +708,14 @@ int main(int argc, char **argv) {
   vmhud_ble::VmhudEngine engine(gatt, kBridgeLogPath, kBledLogPath,
                                 kDaemonLogPath, kShimJsonPath, kMuxLogPath, kBootLogPath);
 
+  const uint8_t initOverTol = loadPersistedOverTol();
   DaemonCtx dctx;
   dctx.hci = &hci;
   dctx.gatt = &gatt;
   dctx.engine = &engine;
   vmhud_ipc_init(&dctx.ipcState);
+  dctx.ipcState.over_tol = initOverTol;
+  engine.setOverTol(initOverTol);
 
   vmhud_ble::GattCallbacks gcb;
   gcb.ctx = &dctx;
@@ -660,6 +749,7 @@ int main(int argc, char **argv) {
   ecb.clearLane = cbClearLane;
   ecb.wakeHud = cbWakeHud;
   ecb.setDebugMode = cbSetDebugMode;
+  ecb.setOverTol = cbSetOverTol;
   ecb.disconnectAcl = cbDisconnectAcl;
   ecb.startWakeBeacon = cbStartWakeBeacon;
   ecb.stopWakeBeacon = cbStopWakeBeacon;
@@ -668,6 +758,7 @@ int main(int argc, char **argv) {
 
   if (!hci.openPty(ttyLePath)) {
     bledLogf(1, "Cannot open dedicated LE PTY %s: %s", ttyLePath, strerror(errno));
+    closeCanSocket();
     closeWakeSocket();
     releaseLock();
     return 1;
@@ -676,6 +767,7 @@ int main(int argc, char **argv) {
   if (!hci.initControllerAndAdvertise("VIETMAP-HUD-H50")) {
     bledLogf(1, "HCI LE initialization failed on %s", ttyLePath);
     hci.closePty();
+    closeCanSocket();
     closeWakeSocket();
     releaseLock();
     return 1;
@@ -685,9 +777,13 @@ int main(int argc, char **argv) {
 
   while (!g_stop) {
     const int pollMs = engine.nextPollTimeoutMs(vmhud_ble::monotonicMs());
-    if (!hci.pollOnce(pollMs)) {
+    bool canReady = false;
+    if (!hci.pollOnce(pollMs, g_canFd, &canReady)) {
       bledLogf(1, "LE transport lost on %s", ttyLePath);
       break;
+    }
+    if (canReady) {
+      drainCanSocket(engine);
     }
     engine.tick(vmhud_ble::monotonicMs());
   }
@@ -699,6 +795,7 @@ int main(int argc, char **argv) {
   engine.clearAllEphemeralOutputs();
   hci.closePty();
   closeBledLog();
+  closeCanSocket();
   closeWakeSocket();
   releaseLock();
   return 0;

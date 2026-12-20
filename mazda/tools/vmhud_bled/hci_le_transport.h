@@ -364,7 +364,8 @@ class HciLeTransport {
     }
   }
 
-  bool pollOnce(int timeoutMs) {
+  bool pollOnce(int timeoutMs, int extraFd = -1, bool *extraReadable = nullptr) {
+    if (extraReadable) *extraReadable = false;
     if (fd_ < 0) return false;
     flushTxQueue();
 
@@ -375,16 +376,23 @@ class HciLeTransport {
       return false;
     }
 
-    struct pollfd pfd {fd_, POLLIN, 0};
-    int pr = poll(&pfd, 1, timeoutMs);
+    struct pollfd pfds[2] = {
+        {fd_, POLLIN, 0},
+        {extraFd, POLLIN, 0},
+    };
+    const nfds_t nfds = (extraFd >= 0) ? 2 : 1;
+    int pr = poll(pfds, nfds, timeoutMs);
     if (pr < 0) {
       if (errno == EINTR) return true;
       return false;
     }
-    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+    if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
       return false;
     }
-    if (pfd.revents & POLLIN) {
+    if (extraFd >= 0 && extraReadable && (pfds[1].revents & POLLIN)) {
+      *extraReadable = true;
+    }
+    if (pfds[0].revents & POLLIN) {
       uint8_t buf[512];
       for (;;) {
         ssize_t n = read(fd_, buf, sizeof(buf));

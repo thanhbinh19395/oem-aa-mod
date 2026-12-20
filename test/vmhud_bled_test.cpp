@@ -103,6 +103,7 @@ struct MockHarness {
   int clearLaneCount = 0;
   std::vector<char> wakeCodes;
   int debugSet = -1;
+  int lastOverTol = -1;
   int disconnectCount = 0;
   int wakeBeaconStarts = 0;
   int wakeBeaconStops = 0;
@@ -962,6 +963,11 @@ void testVmhudIpcPacketValidationAndRoundTrip() {
   bad = p;
   bad.nav_icon = 61u;
   assert(vmhud_ipc_validate(&bad, sizeof(bad)) == 0);
+  bad = p;
+  bad.over_tol = 21u;
+  assert(vmhud_ipc_validate(&bad, sizeof(bad)) == 0);
+  p.over_tol = 5u;
+  assert(vmhud_ipc_validate(&p, sizeof(p)) == 1);
 
   // Long UTF-8 string truncation must stay valid UTF-8 and <= VMHUD_IPC_MAX_ROAD
   std::string longUtf8;
@@ -1060,6 +1066,73 @@ void testLogPullTailCapWithDeflate() {
   printf("  [PASS] testLogPullTailCapWithDeflate\n");
 }
 
+void testOverTolAndCanOverspeed() {
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/nonexistent_bridge.log", "/nonexistent_bled.log");
+  vmhud_ble::EngineCallbacks cb;
+  cb.ctx = &h;
+  cb.setOverTol = [](void *ctx, uint8_t tol) {
+    static_cast<MockHarness *>(ctx)->lastOverTol = static_cast<int>(tol);
+  };
+  eng.setCallbacks(cb);
+  vmhud_ble::GattCallbacks gcb;
+  gcb.ctx = &h;
+  gcb.sendAtt = hSendAtt;
+  h.gatt.setCallbacks(gcb);
+
+  // op=0x06 sets overspeed tolerance and clamps > 20 to 20
+  const uint8_t tol3[2] = {0x06u, 3u};
+  eng.onCphCtrlWrite(tol3, sizeof(tol3), 1000);
+  assert(h.lastOverTol == 3);
+  const uint8_t tol99[2] = {0x06u, 99u};
+  eng.onCphCtrlWrite(tol99, sizeof(tol99), 1000);
+  assert(h.lastOverTol == 20);
+
+  // Connect H50 + subscribe H50 (0x0015) and CPH FFF9 (0x0023)
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x02\xF7\x00"), 3);  // MTU 247
+  eng.onBleConnect(1000);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x12\x15\x00\x01\x00"), 5);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x12\x23\x00\x01\x00"), 5);
+  eng.onH50SubChange(1, 1000);
+  eng.onCphSubChange(1, 1000);
+  const uint8_t spPayload[5] = {60, 0, 0, 0, 0};
+  uint8_t spEnc[32];
+  size_t spLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, spPayload, sizeof(spPayload), 100u,
+      spEnc, sizeof(spEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc, spLen, 1000);
+  eng.tick(1000);
+  const size_t baseNotifies = h.cphNotifies.size();
+  assert(baseNotifies >= 1);
+
+  // CAN overspeed ON -> sets st.overspeed = true and immediately emits 0xA8 notify
+  eng.onCanOverspeed(1, 1100);
+  assert(h.cphNotifies.size() == baseNotifies + 1);
+  vmhud::CphTelemetryState dec{};
+  assert(vmhud::decodeCphFrame(h.cphNotifies.back().data(), h.cphNotifies.back().size(), dec));
+  assert(dec.overspeed == true);
+
+  // Duplicate CAN overspeed ON -> suppressed (no extra notify)
+  eng.onCanOverspeed(1, 1200);
+  assert(h.cphNotifies.size() == baseNotifies + 1);
+
+  // CAN overspeed OFF -> clears st.overspeed and immediately emits 0xA8 notify
+  eng.onCanOverspeed(0, 1300);
+  assert(h.cphNotifies.size() == baseNotifies + 2);
+  assert(vmhud::decodeCphFrame(h.cphNotifies.back().data(), h.cphNotifies.back().size(), dec));
+  assert(dec.overspeed == false);
+
+  // CAN inactive -> falls back cleanly (no crash, remains false when GPS speed absent)
+  eng.onCanOverspeed(-1, 1400);
+  assert(h.cphNotifies.size() == baseNotifies + 2);
+
+  // Default tolerance = 0 check via evaluateOverspeed
+  assert(vmhud::evaluateOverspeed(50, 50, false, 0) == false);
+  assert(vmhud::evaluateOverspeed(50, 51, false, 0) == true);
+  assert(vmhud::evaluateOverspeed(50, 50, true, 0) == false);
+  printf("  [PASS] testOverTolAndCanOverspeed\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1075,6 +1148,7 @@ int main() {
   testNextPollTimeoutAdaptive();
   testVmhudIpcPacketValidationAndRoundTrip();
   testLogPullTailCapWithDeflate();
+  testOverTolAndCanOverspeed();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }
