@@ -40,7 +40,8 @@
 #include "hud_send.h"
 #include "next_splim_policy.h"            // 10s "Tốc độ tiếp theo" alert + nav queue
 #include "../oem/libjcivbsnaviclient.h"   // OEM transport (libjcidbus + VBS_NAVI_*)
-#include "../oem/libjcivbsvdtclient.h"    // CAN vehicle speed (Veh_V_ActlEng)
+#include "../oem/libjcivbsbcmclient.h"    // CAN vehicle speed (CarSpeedResp, live 10 Hz)
+#include "../oem/libjcivbsvdtclient.h"    // CAN vehicle speed fallback (Veh_V_ActlEng)
 #include "common/config.h"                // runtime libpatch.conf (carplay_* keys)
 #include "common/oem_lane_glyph.h"        // OEM lane code -> cluster glyph (Table A/B)
 #include "common/thread_util.h"           // preload_thread_create (256 KiB bounded stack)
@@ -569,6 +570,33 @@ extern "C" void hud_vdt_speed_cb(void *conn, uint16_t raw, void *user)
     }
 }
 
+// VBS_BCM_CarSpeedResp CAN signal callback (0.01 km/h per LSB with +10000 offset).
+// Verified live on-car at 10 Hz continuous via dbus-monitor (10000 = 0 km/h).
+extern "C" void hud_bcm_speed_cb(void *conn, uint32_t raw, void *user)
+{
+    (void)conn; (void)user;
+    if (raw < 10000u || raw > 40000u) return;
+
+    uint16_t kmh = static_cast<uint16_t>((raw - 10000u + 50u) / 100u);
+    if (kmh > 300u) kmh = 300u;
+
+    g_can_speed_ms.store(mono_ms(), std::memory_order_release);
+    const uint16_t prev = g_can_speed_kmh.exchange(kmh, std::memory_order_acq_rel);
+
+    static std::atomic<uint32_t> s_bcm_cb_count{0};
+    const uint32_t n = s_bcm_cb_count.fetch_add(1, std::memory_order_relaxed);
+    const uint16_t diff = (kmh >= prev) ? static_cast<uint16_t>(kmh - prev)
+                                        : static_cast<uint16_t>(prev - kmh);
+    if (__builtin_expect(libpatch_is_debug_enabled(), 0) && (n < 3u || diff >= 10u)) {
+        LOGD("bcm_speed: raw=%u -> %u km/h",
+             static_cast<unsigned>(raw), static_cast<unsigned>(kmh));
+    }
+
+    if (kmh != prev && g_splim_active.load(std::memory_order_relaxed)) {
+        wake_sender();
+    }
+}
+
 // Non-blocking 1-byte datagram to vmhud_bled (@vmhud_can) on CAN overspeed change.
 static void send_can_over_byte(char code)
 {
@@ -887,6 +915,9 @@ bool sender_setup()
     VBS_NAVI_GetHUDStatus(g_conn, reinterpret_cast<void *>(&hud_status_cb), nullptr);
     LOGD("hud sender: HUD-status probe sent (sending enabled, fail-open)");
 
+    int brc = VBS_BCM_CarSpeedResp_enable(g_conn, 1, &hud_bcm_speed_cb, nullptr);
+    LOGD("hud sender: BCM CarSpeedResp subscribe rc=%d", brc);
+
     int vrc = VBS_VDT_Veh_V_ActlEng_enable(g_conn, 1, &hud_vdt_speed_cb, nullptr);
     LOGD("hud sender: VDT Veh_V_ActlEng subscribe rc=%d", vrc);
     return true;
@@ -915,6 +946,7 @@ void sender_teardown()
         usleep(50 * 1000);   // let the worker flush the clear before we stop it
     }
 
+    (void)VBS_BCM_CarSpeedResp_enable(g_conn, 0, nullptr, nullptr);
     (void)VBS_VDT_Veh_V_ActlEng_enable(g_conn, 0, nullptr, nullptr);
     JCIDBUS_worker_stop(g_conn);
     JCIDBUS_conn_disconnect(g_conn);
