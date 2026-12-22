@@ -1112,7 +1112,9 @@ void *sender_main(void *)
     bool           ipc_binary_active = false;
     VmhudIpcInbox  ipc_inbox = {};
     int64_t        last_ipc_pkt_ms = 0;
-    constexpr int64_t kRoadRebumpDelayMs = 2000LL;
+    constexpr int64_t kRoadRebumpDelayMs    = 1500LL;
+    constexpr int64_t kRoadPeriodicRebumpMs = 5000LL;
+    constexpr int64_t kRoadGlitchRebumpMs   = 800LL;
     int64_t        road_rebump_due_ms = 0;
     bool           keepalive_due = false;
     int64_t        next_keepalive_ms = mono_ms() + 500LL;
@@ -1204,8 +1206,7 @@ void *sender_main(void *)
                 cached_has_inc = read_vmnextsplim(cached_inc_alert);
                 cached_has_vmnav = (!g_have_guidance.load(std::memory_order_acquire) &&
                                     read_vmnav(cached_vmnav));
-                cached_has_vmlane = (!g_have_guidance.load(std::memory_order_acquire) &&
-                                     read_vmlane(cached_vmlane));
+                cached_has_vmlane = read_vmlane(cached_vmlane);
             }
         }
 
@@ -1311,9 +1312,14 @@ void *sender_main(void *)
                     last_processed = s2;
                     next_ctrl.on_nav_update();
                 }
-                if (ns.changed || over_changed || (over && splim_changed) || keepalive_due) {
-                    NaviSnapshot alert_snap;
-                    make_next_splim_snap(next_ctrl.dist_m(), alert_snap);
+                NaviSnapshot alert_snap;
+                make_next_splim_snap(next_ctrl.dist_m(), alert_snap);
+                if (cached_has_vmlane) {
+                    std::memcpy(alert_snap.lanes, cached_vmlane, sizeof(alert_snap.lanes));
+                }
+                const bool alert_lanes_changed =
+                    (std::memcmp(alert_snap.lanes, prev.lanes, sizeof(prev.lanes)) != 0);
+                if (ns.changed || over_changed || (over && splim_changed) || alert_lanes_changed || keepalive_due) {
                     const uint16_t eff_splim = over ? splim : next_ctrl.limit();
                     if (over) {
                         apply_overspeed_snap(alert_snap);
@@ -1385,6 +1391,11 @@ void *sender_main(void *)
                                         : 0;
                             }
                         }
+                    } else if (render_cache.icon != 0 && has_visible_road(render_cache.folded_road)) {
+                        const int64_t glitch_due = now_ms + kRoadGlitchRebumpMs;
+                        if (road_rebump_due_ms == 0 || glitch_due < road_rebump_due_ms) {
+                            road_rebump_due_ms = glitch_due;
+                        }
                     }
                 } else {
                     road_rebump_due_ms = 0;
@@ -1415,14 +1426,22 @@ void *sender_main(void *)
                 NaviSnapshot curSnap =
                     cp_guiding  ? snap :
                     using_vmnav ? cached_vmnav : kBlankSnap;
-                if (using_vmnav && cached_has_vmlane) {
+                if (cached_has_vmlane) {
                     std::memcpy(curSnap.lanes, cached_vmlane, sizeof(curSnap.lanes));
+                    if (!cp_guiding && !using_vmnav &&
+                        curSnap.direct_icon == 0 && curSnap.turn_event == 0) {
+                        curSnap.direct_icon   = MazdaIcon::HUD_STRAIGHT;
+                        curSnap.distance_dec  = 0;
+                        curSnap.distance_unit = 1;  // METERS
+                    }
                 }
                 if (over) {
                     apply_overspeed_snap(curSnap);
                 }
 
                 const bool vmnav_ended = (prev_vmnav && !using_vmnav && !cp_guiding);
+                const bool vmlane_changed =
+                    (std::memcmp(curSnap.lanes, prev.lanes, sizeof(prev.lanes)) != 0);
                 const bool vmnav_changed =
                     (!cp_guiding) &&
                     (using_vmnav != prev_vmnav ||
@@ -1437,7 +1456,7 @@ void *sender_main(void *)
 
                 if (pending_restore && !cp_guiding && !using_vmnav) {
                     road_rebump_due_ms = 0;
-                    if (libpatch_config::carplay_speed_limit() && splim > 0) {
+                    if ((libpatch_config::carplay_speed_limit() && splim > 0) || cached_has_vmlane) {
                         if (send_one(curSnap, prev, sync_bit, painted,
                                      /*splim_changed=*/true, /*force=*/true, render_cache)) {
                             prev            = curSnap;
@@ -1459,7 +1478,7 @@ void *sender_main(void *)
                     road_rebump_due_ms = 0;
                     LOGD("hud: VietMap BLE nav ended -> maneuver off (splim=%u)",
                          static_cast<unsigned>(splim));
-                    if (libpatch_config::carplay_speed_limit() && splim > 0) {
+                    if ((libpatch_config::carplay_speed_limit() && splim > 0) || cached_has_vmlane) {
                         if (send_one(curSnap, prev, sync_bit, painted,
                                      /*splim_changed=*/true, /*force=*/true, render_cache)) {
                             prev            = curSnap;
@@ -1477,8 +1496,8 @@ void *sender_main(void *)
                         last_processed  = s2;
                         pending_restore = false;
                     }
-                } else if (pending_restore || over_changed || s2 != last_processed || splim_changed || vmnav_changed) {
-                    if (!cp_guiding && !using_vmnav && splim == 0) {
+                } else if (pending_restore || over_changed || s2 != last_processed || splim_changed || vmnav_changed || vmlane_changed) {
+                    if (!cp_guiding && !using_vmnav && splim == 0 && !cached_has_vmlane) {
                         road_rebump_due_ms = 0;
                         if (send_clear(sync_bit, render_cache)) {
                             prev            = {};
@@ -1507,16 +1526,22 @@ void *sender_main(void *)
                                         ? (now_ms + kRoadRebumpDelayMs)
                                         : 0;
                             } else if (rebump_now) {
-                                road_rebump_due_ms = 0;
+                                road_rebump_due_ms =
+                                    (render_cache.icon != 0 && has_visible_road(render_cache.folded_road))
+                                        ? (now_ms + kRoadPeriodicRebumpMs)
+                                        : 0;
                             }
                         }
                     }
-                } else if ((cp_guiding || using_vmnav || prev_splim != 0) && (keepalive_due || rebump_now)) {
+                } else if ((cp_guiding || using_vmnav || prev_splim != 0 || cached_has_vmlane) && (keepalive_due || rebump_now)) {
                     if (send_one(prev, prev, sync_bit, painted, false,
                                  /*force=*/true, render_cache,
                                  /*force_sync_bump=*/rebump_now) &&
                         rebump_now) {
-                        road_rebump_due_ms = 0;
+                        road_rebump_due_ms =
+                            (render_cache.icon != 0 && has_visible_road(render_cache.folded_road))
+                                ? (now_ms + kRoadPeriodicRebumpMs)
+                                : 0;
                     }
                 }
             }

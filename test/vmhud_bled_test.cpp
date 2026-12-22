@@ -1133,6 +1133,70 @@ void testOverTolAndCanOverspeed() {
   printf("  [PASS] testOverTolAndCanOverspeed\n");
 }
 
+void testUpcomingAlertPersistsWhileStationaryUntilCleared() {
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/nonexistent_bridge.log", "/nonexistent_bled.log");
+  wireHarness(h, eng);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x02\xF7\x00"), 3);
+  eng.onBleConnect(1000);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x12\x15\x00\x01\x00"), 5);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x12\x23\x00\x01\x00"), 5);
+  eng.onH50SubChange(1, 1000);
+  eng.onCphSubChange(1, 1000);
+
+  const uint8_t spPayload[5] = {60, 0, 0, 0, 0};
+  uint8_t spEnc[32];
+  size_t spLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, spPayload, sizeof(spPayload), 100u,
+      spEnc, sizeof(spEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc, spLen, 1000);
+
+  // Send H50 0x03 with upcoming speed limit 50 @ 250m and upcoming residential-in @ 200m
+  const uint8_t upPayload[10] = {
+      vmhud::kH50AlertSpeedLimit, 0x00, 0x00, 0xFA, 50,
+      vmhud::kH50AlertResidentialIn, 0x00, 0x00, 0xC8, 0,
+  };
+  uint8_t upEnc[32];
+  size_t upLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdUpcomingAlert, upPayload, sizeof(upPayload), 101u,
+      upEnc, sizeof(upEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(upEnc, upLen, 1000);
+  eng.tick(1000);
+
+  assert(!h.cphNotifies.empty());
+  vmhud::CphTelemetryState dec{};
+  assert(vmhud::decodeCphFrame(h.cphNotifies.back().data(), h.cphNotifies.back().size(), dec));
+  assert(dec.upcomingSpeedLimit == 50);
+  assert(dec.upcomingSpeedDistM == 250);
+  assert(dec.activeSignCode == vmhud::kSignResidentialStart);
+  assert(dec.activeSignDistM == 200);
+
+  // Advance 25 seconds with no retransmission (simulating H50 shouldSend dedup while stopped).
+  // Both upcoming speed limit and secondary sign MUST remain present.
+  const size_t notifiesBeforeWait = h.cphNotifies.size();
+  eng.tick(26000);
+  assert(h.cphNotifies.size() == notifiesBeforeWait);
+  assert(vmhud::decodeCphFrame(h.cphNotifies.back().data(), h.cphNotifies.back().size(), dec));
+  assert(dec.upcomingSpeedLimit == 50);
+  assert(dec.upcomingSpeedDistM == 250);
+  assert(dec.activeSignCode == vmhud::kSignResidentialStart);
+  assert(dec.activeSignDistM == 200);
+
+  // Explicit H50 0x03 clear frame removes both immediately.
+  const uint8_t clrPayload[10] = {};
+  uint8_t clrEnc[32];
+  size_t clrLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdUpcomingAlert, clrPayload, sizeof(clrPayload), 102u,
+      clrEnc, sizeof(clrEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(clrEnc, clrLen, 26500);
+  eng.tick(26500);
+  assert(h.cphNotifies.size() == notifiesBeforeWait + 1);
+  assert(vmhud::decodeCphFrame(h.cphNotifies.back().data(), h.cphNotifies.back().size(), dec));
+  assert(dec.upcomingSpeedLimit == 0);
+  assert(dec.activeSignCode == vmhud::kSignNone);
+  printf("  [PASS] testUpcomingAlertPersistsWhileStationaryUntilCleared\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1149,6 +1213,7 @@ int main() {
   testVmhudIpcPacketValidationAndRoundTrip();
   testLogPullTailCapWithDeflate();
   testOverTolAndCanOverspeed();
+  testUpcomingAlertPersistsWhileStationaryUntilCleared();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

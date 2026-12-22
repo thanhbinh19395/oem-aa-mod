@@ -51,9 +51,7 @@ class VmhudEngine {
   static constexpr uint64_t kH50SubReadyFallbackMs = 2000ull;
   static constexpr uint64_t kH50WriteReplyGraceMs  = 150ull;
   static constexpr uint64_t kWakePostReadyDelayMs  = 500ull;
-  static constexpr uint64_t kSignDistStaleMs       = 3500ull;
   static constexpr uint64_t kSpeedStaleMs          = 5000ull;
-  static constexpr uint64_t kNextSourceStaleMs     = 5000ull;
   static constexpr uint64_t kNextClearDebounceMs   = 3000ull;
   static constexpr uint64_t kNextReemitMs          = 1000ull;
   static constexpr uint64_t kSplimRefreshMs        = 3000ull;
@@ -328,8 +326,7 @@ class VmhudEngine {
 
     uint8_t candNextLim = 0;
     uint16_t candNextDist = 0;
-    if (nextLimit_ >= 5u && nextLimit_ <= 200u &&
-        elapsedSince(nowMs, nextRxMs_) <= kNextSourceStaleMs) {
+    if (nextLimit_ >= 5u && nextLimit_ <= 200u) {
       candNextLim = nextLimit_;
       candNextDist = nextDist_;
     }
@@ -499,10 +496,6 @@ class VmhudEngine {
         elapsedSince(nowMs, lastSpeedRxMs_) < kSpeedStaleMs) {
       considerDeadline(lastSpeedRxMs_ + kSpeedStaleMs);
     }
-    if (nextLimit_ >= 5u && nextLimit_ <= 200u &&
-        elapsedSince(nowMs, nextRxMs_) < kNextSourceStaleMs) {
-      considerDeadline(nextRxMs_ + kNextSourceStaleMs);
-    }
     if (latchedNextLimit_ != 0) {
       if (elapsedSince(nowMs, lastNextEmitMs_) < kNextReemitMs) {
         considerDeadline(lastNextEmitMs_ + kNextReemitMs);
@@ -511,10 +504,6 @@ class VmhudEngine {
           elapsedSince(nowMs, nextAbsentSinceMs_) < kNextClearDebounceMs) {
         considerDeadline(nextAbsentSinceMs_ + kNextClearDebounceMs);
       }
-    }
-    if (upcomingSignCode_ != vmhud::kSignNone &&
-        elapsedSince(nowMs, upcomingSignRxMs_) < kSignDistStaleMs) {
-      considerDeadline(upcomingSignRxMs_ + kSignDistStaleMs);
     }
 
     const bool vmLinkReady = subH50_ || h50RxSeen_;
@@ -659,7 +648,6 @@ class VmhudEngine {
         if (up.upcomingSpeedLimit >= 5u && up.upcomingSpeedLimit <= 200u) {
           nextLimit_ = up.upcomingSpeedLimit;
           nextDist_ = up.upcomingSpeedDistM;
-          nextRxMs_ = nowMs;
         } else {
           nextLimit_ = 0;
           nextDist_ = 0;
@@ -669,7 +657,6 @@ class VmhudEngine {
           upcomingSignDist_ = up.signDistM;
           upcomingSign2Code_ = up.sign2Code;
           upcomingSign2Dist_ = up.sign2DistM;
-          upcomingSignRxMs_ = nowMs;
         } else {
           upcomingSignCode_ = vmhud::kSignNone;
           upcomingSignDist_ = 0;
@@ -948,7 +935,7 @@ class VmhudEngine {
     if (cb_.wakeHud) cb_.wakeHud(cb_.ctx, 'W');
   }
 
-  void refreshCphCharacteristic(uint64_t nowMs) {
+  void refreshCphCharacteristic(uint64_t /*nowMs*/) {
     vmhud::CphTelemetryState st{};
     const bool vmActive = vietmapActive();
     st.vietmapConnected = vmActive;
@@ -964,15 +951,12 @@ class VmhudEngine {
       st.stickySign2 = h50StickySign2_;
 
       if (nextLimit_ >= 5u && nextLimit_ <= 200u &&
-          elapsedSince(nowMs, nextRxMs_) <= kNextSourceStaleMs &&
           nextLimit_ != postedLimit_) {
         st.upcomingSpeedLimit = nextLimit_;
         st.upcomingSpeedDistM = nextDist_;
       }
 
-      const bool upFresh = (upcomingSignCode_ != vmhud::kSignNone) &&
-                           (elapsedSince(nowMs, upcomingSignRxMs_) <= kSignDistStaleMs);
-      if (upFresh) {
+      if (upcomingSignCode_ != vmhud::kSignNone) {
         st.activeSignCode = upcomingSignCode_;
         st.activeSignDistM = upcomingSignDist_;
         st.upcomingSign2Code = upcomingSign2Code_;
@@ -1287,10 +1271,8 @@ class VmhudEngine {
   uint16_t upcomingSignDist_ = 0;
   uint8_t upcomingSign2Code_ = vmhud::kSignNone;
   uint16_t upcomingSign2Dist_ = 0;
-  uint64_t upcomingSignRxMs_ = 0;
   uint8_t nextLimit_ = 0;
   uint16_t nextDist_ = 0;
-  uint64_t nextRxMs_ = 0;
   bool nextResetReq_ = false;
   bool overClearReq_ = false;
 
