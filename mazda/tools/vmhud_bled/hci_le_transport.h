@@ -64,9 +64,25 @@ struct ShimStatus {
   bool     valid = false;
   int      leReady = 0;
   int      leOn = 0;
+  bool     hasLeHandle = false;
+  int      leHandle = -1;
   uint64_t leYields = 0;
   uint64_t bdsResets = 0;
 };
+
+inline bool extractJsonInt64(const char *json, const char *key, int64_t &outVal) {
+  if (!json || !key) return false;
+  const char *p = strstr(json, key);
+  if (!p) return false;
+  p += strlen(key);
+  while (*p == ' ' || *p == '\t') ++p;
+  if (*p != '-' && (*p < '0' || *p > '9')) return false;
+  char *end = nullptr;
+  long long v = strtoll(p, &end, 10);
+  if (end == p) return false;
+  outVal = static_cast<int64_t>(v);
+  return true;
+}
 
 inline bool extractJsonUint64(const char *json, const char *key, uint64_t &outVal) {
   if (!json || !key) return false;
@@ -93,6 +109,11 @@ inline bool parseShimStatusJson(const char *json, ShimStatus &out) {
   }
   out.leReady = (leReady != 0) ? 1 : 0;
   out.leOn = (leOn != 0) ? 1 : 0;
+  int64_t handleVal = -1;
+  if (extractJsonInt64(json, "\"le_handle\":", handleVal)) {
+    out.hasLeHandle = true;
+    out.leHandle = static_cast<int>(handleVal);
+  }
   (void)extractJsonUint64(json, "\"le_yields\":", out.leYields);
   (void)extractJsonUint64(json, "\"bds_resets\":", out.bdsResets);
   out.valid = true;
@@ -592,6 +613,21 @@ class HciLeTransport {
 
   bool wakeBeaconActive() const { return wakeBeaconActive_; }
 
+  void forceLocalDisconnect(uint8_t reason = 0x16) {
+    if (connHandle_ == 0xFFFFu) return;
+    const uint16_t h = connHandle_;
+    connHandle_ = 0xFFFFu;
+    inflightPkts_ = 0;
+    lastTxAclMs_ = 0;
+    txQueueHead_ = 0;
+    txQueueTail_ = 0;
+    txQueueCount_ = 0;
+    l2capNeed_ = 0;
+    l2capPos_ = 0;
+    wakeBeaconActive_ = false;
+    if (cb_.onDisconnect) cb_.onDisconnect(cb_.ctx, h, reason);
+  }
+
   bool disconnect(uint8_t reason = 0x13) {
     if (connHandle_ == 0xFFFFu) return false;
     uint8_t p[3] = {
@@ -600,7 +636,16 @@ class HciLeTransport {
         reason
     };
     uint8_t status = 0xFF;
-    return sendCmdSync(kHciDisconnect, p, sizeof(p), &status) && status == 0x00;
+    if (!sendCmdSync(kHciDisconnect, p, sizeof(p), &status)) {
+      return false;
+    }
+    if (status == 0x02) {
+      // Unknown Connection Identifier: controller already dropped the link without 0x05.
+      logf(0, "HCI_Disconnect status=0x02 (unknown handle), clearing local link");
+      forceLocalDisconnect(0x16);
+      return true;
+    }
+    return status == 0x00;
   }
 
   bool queueAttPdu(const uint8_t *pdu, size_t len) {

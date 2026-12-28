@@ -828,15 +828,22 @@ void testBootStrikeHelper() {
 
 void testShimStatusParsing() {
   const char *activeJson =
-      "{\"version\":\"2.1.4\",\"pid\":2415,\"bds_resets\":3,\"le_yields\":2,"
+      "{\"version\":\"2.1.4\",\"pid\":2415,\"le_handle\":-1,\"bds_resets\":3,\"le_yields\":2,"
       "\"bds_ready\":1,\"le_ready\":1,\"le_on\":0}";
   vmhud_ble::ShimStatus st{};
   assert(vmhud_ble::parseShimStatusJson(activeJson, st));
   assert(st.valid);
   assert(st.leReady == 1);
   assert(st.leOn == 0);
+  assert(st.hasLeHandle && st.leHandle == -1);
   assert(st.leYields == 2u);
   assert(st.bdsResets == 3u);
+
+  // Connected handle (positive integer)
+  const char *connJson = "{\"le_handle\":16,\"le_ready\":1,\"le_on\":1}";
+  vmhud_ble::ShimStatus stConn{};
+  assert(vmhud_ble::parseShimStatusJson(connJson, stConn));
+  assert(stConn.valid && stConn.hasLeHandle && stConn.leHandle == 16);
 
   // Missing required fields -> invalid
   vmhud_ble::ShimStatus bad{};
@@ -848,14 +855,54 @@ void testShimStatusParsing() {
   snprintf(path, sizeof(path), "/tmp/vmhud_shim_test_%d.json", static_cast<int>(getpid()));
   FILE *f = fopen(path, "w");
   assert(f != nullptr);
-  fputs("{\"le_ready\":0,\"le_on\":0,\"le_yields\":5,\"bds_resets\":4}", f);
+  fputs("{\"le_handle\":-1,\"le_ready\":0,\"le_on\":0,\"le_yields\":5,\"bds_resets\":4}", f);
   fclose(f);
   vmhud_ble::ShimStatus fromFile{};
   assert(vmhud_ble::readShimStatus(path, fromFile));
   assert(fromFile.valid && fromFile.leReady == 0 && fromFile.leOn == 0);
+  assert(fromFile.hasLeHandle && fromFile.leHandle == -1);
   assert(fromFile.leYields == 5u && fromFile.bdsResets == 4u);
   unlink(path);
   printf("  [PASS] testShimStatusParsing\n");
+}
+
+void testForceLocalDisconnect() {
+  vmhud_ble::HciLeTransport hci;
+  struct Cap {
+    int connects = 0;
+    int disconnects = 0;
+    uint16_t lastDiscHandle = 0;
+    uint8_t lastDiscReason = 0;
+  } cap;
+  vmhud_ble::HciCallbacks cb;
+  cb.ctx = &cap;
+  cb.onConnect = [](void *ctx, uint16_t) { static_cast<Cap *>(ctx)->connects++; };
+  cb.onDisconnect = [](void *ctx, uint16_t h, uint8_t reason) {
+    auto *c = static_cast<Cap *>(ctx);
+    c->disconnects++;
+    c->lastDiscHandle = h;
+    c->lastDiscReason = reason;
+  };
+  hci.setCallbacks(cb);
+
+  // Feed LE Connection Complete (handle 0x0010)
+  const uint8_t connEvt[] = {0x04, 0x3E, 0x04, 0x01, 0x00, 0x10, 0x00};
+  hci.feedRxBytes(connEvt, sizeof(connEvt));
+  assert(hci.isConnected());
+  assert(hci.connHandle() == 0x0010u);
+  assert(cap.connects == 1);
+
+  // Force local disconnect -> clears state and invokes onDisconnect once
+  hci.forceLocalDisconnect(0x16);
+  assert(!hci.isConnected());
+  assert(cap.disconnects == 1);
+  assert(cap.lastDiscHandle == 0x0010u);
+  assert(cap.lastDiscReason == 0x16u);
+
+  // Idempotent when already disconnected
+  hci.forceLocalDisconnect(0x16);
+  assert(cap.disconnects == 1);
+  printf("  [PASS] testForceLocalDisconnect\n");
 }
 
 void testHciFeedRxBytesBackToBack() {
@@ -1248,6 +1295,7 @@ int main() {
   testH50LaneGuidanceEndToEnd();
   testBootStrikeHelper();
   testShimStatusParsing();
+  testForceLocalDisconnect();
   testHciFeedRxBytesBackToBack();
   testNextPollTimeoutAdaptive();
   testVmhudIpcPacketValidationAndRoundTrip();

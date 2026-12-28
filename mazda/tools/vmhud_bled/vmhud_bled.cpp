@@ -783,6 +783,7 @@ int main(int argc, char **argv) {
   uint64_t reAdvRetryAtMs = 0;
   bool waitingLeReady = false;
   int reAdvFailCount = 0;
+  int ghostHandleStrikes = 0;
   {
     vmhud_ble::ShimStatus initSt{};
     if (vmhud_ble::readShimStatus(kShimJsonPath, initSt) && initSt.valid) {
@@ -812,7 +813,30 @@ int main(int argc, char **argv) {
       dctx.needReAdv = false;
       waitingLeReady = false;
       reAdvFailCount = 0;
+      if ((nowMs - lastShimCheckMs) >= 2000ull) {
+        lastShimCheckMs = nowMs;
+        vmhud_ble::ShimStatus st{};
+        if (vmhud_ble::readShimStatus(kShimJsonPath, st) && st.valid) {
+          const bool resetsChanged = shimBaselineSet && (st.bdsResets != lastShimBdsResets);
+          if (st.hasLeHandle && st.leHandle < 0) {
+            ++ghostHandleStrikes;
+          } else {
+            ghostHandleStrikes = 0;
+          }
+          const bool ghostLink = (st.leOn == 0) || resetsChanged || (ghostHandleStrikes >= 2);
+          lastShimBdsResets = st.bdsResets;
+          lastShimLeYields = st.leYields;
+          shimBaselineSet = true;
+          if (ghostLink) {
+            bledLogf(0, "Ghost LE link detected via shim.json (le_on=%d le_handle=%d resets=%llu), forcing local disconnect",
+                     st.leOn, st.leHandle, static_cast<unsigned long long>(st.bdsResets));
+            ghostHandleStrikes = 0;
+            hci.forceLocalDisconnect(0x16);
+          }
+        }
+      }
     } else if (!g_stop) {
+      ghostHandleStrikes = 0;
       const bool shouldCheckShim =
           dctx.needReAdv || waitingLeReady || (nowMs - lastShimCheckMs) >= 1500ull;
       if (shouldCheckShim) {
