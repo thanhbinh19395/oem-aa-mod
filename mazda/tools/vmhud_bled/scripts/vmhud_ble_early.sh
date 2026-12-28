@@ -22,7 +22,13 @@ skip() {
     exit 0
 }
 
-[ -x "$base/tpmsbt" ] || skip "missing executable $base/tpmsbt"
+if [ -x "$base/vmhud_muxd" ]; then
+    use_self_mux=1
+elif [ -x "$base/tpmsbt" ]; then
+    use_self_mux=0
+else
+    skip "missing executable $base/vmhud_muxd or $base/tpmsbt"
+fi
 [ -x "$base/vmhud_bled" ] || skip "missing executable $base/vmhud_bled"
 [ -c "$physical" ] || skip "radio UART missing"
 [ ! -e /tmp/bds_ready_flag ] || skip "bds already initialized"
@@ -39,6 +45,7 @@ fi
 
 if pidof bds >/dev/null 2>&1 ||
    pidof bds.real >/dev/null 2>&1 ||
+   pidof vmhud_muxd >/dev/null 2>&1 ||
    pidof tpmsbt >/dev/null 2>&1; then
     skip "existing Bluetooth owner"
 fi
@@ -73,17 +80,29 @@ if pidof waa_bt_daemon >/dev/null 2>&1; then
     skip "WAA daemon already running; leaving stock UART"
 fi
 
-: >"$run/le_gate" || skip "cannot open LE gate"
-"$base/vmhud_bled" --start-mux "$run/ttyBDS" "$run/ttyLE" "$run/mux.pid" \
-    "$base/tpmsbt" --chip "$physical" --bds "$run/ttyBDS" --le "$run/ttyLE" \
-    --baud 115200 --status "$run/shim.json" --ready-flag /tmp/bds_ready_flag \
-    --le-delay 5 --classic-quiet 0 --le-gate "$run/le_gate" \
-    </dev/null >>"$run/mux.log" 2>&1 || skip "could not allocate radio PTYs"
+if [ "$use_self_mux" -eq 1 ]; then
+    "$base/vmhud_muxd" --start-mux "$run/ttyBDS" "$run/mux.pid" \
+        "$base/vmhud_muxd" --chip "$physical" --bds "$run/ttyBDS" \
+        --baud 115200 --ready-flag /tmp/bds_ready_flag --ready-out "$run/mux.ready" \
+        --status "$run/shim.json" --le-delay 5 \
+        </dev/null >>"$run/mux.log" 2>&1 || skip "could not start vmhud_muxd"
+else
+    : >"$run/le_gate" || skip "cannot open LE gate"
+    "$base/vmhud_bled" --start-mux "$run/ttyBDS" "$run/ttyLE" "$run/mux.pid" \
+        "$base/tpmsbt" --chip "$physical" --bds "$run/ttyBDS" --le "$run/ttyLE" \
+        --baud 115200 --status "$run/shim.json" --ready-flag /tmp/bds_ready_flag \
+        --le-delay 5 --classic-quiet 0 --le-gate "$run/le_gate" \
+        </dev/null >>"$run/mux.log" 2>&1 || skip "could not allocate radio PTYs"
+fi
 
 mux_pid=$(cat "$run/mux.pid" 2>/dev/null)
-if [ -z "$mux_pid" ] || [ ! -c "$run/ttyBDS" ] || [ ! -c "$run/ttyLE" ] || [ -e /tmp/bds_ready_flag ]; then
+if [ -z "$mux_pid" ] || [ ! -c "$run/ttyBDS" ] || [ -e /tmp/bds_ready_flag ]; then
     [ -n "$mux_pid" ] && kill "$mux_pid" 2>/dev/null
-    skip "mux PTYs unavailable or bds already initialized"
+    skip "mux PTY unavailable or bds already initialized"
+fi
+if [ "$use_self_mux" -eq 0 ] && [ ! -c "$run/ttyLE" ]; then
+    kill "$mux_pid" 2>/dev/null
+    skip "legacy ttyLE unavailable"
 fi
 
 pty=$(readlink "$run/ttyBDS" 2>/dev/null)

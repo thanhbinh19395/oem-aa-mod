@@ -64,7 +64,7 @@ HUD_DIR       := ../mazda/patches/blmjciaapa/hud
 HOST_CXXFLAGS := -std=gnu++11 -O2 -Wall -Wextra -I$(HUD_DIR) -I../mazda/patches
 
 BUILD := build
-TOOLS := gsi_test lane_test nav16_test nav_carplay_test vietmap_ble_hud_test vmhud_bled_test
+TOOLS := gsi_test lane_test nav16_test nav_carplay_test vietmap_ble_hud_test vmhud_bled_test vmhud_muxd_test
 BINS  := $(addprefix $(BUILD)/,$(TOOLS))
 
 .PHONY: all clean $(TOOLS)
@@ -93,6 +93,10 @@ $(BUILD)/vietmap_ble_hud_test: vietmap_ble_hud_test.cpp | $(BUILD)
 # vmhud_bled_test is a HOST binary — exercises on-CMU AES-128-CBC, GATT server, HCI, and H50/CPH engine.
 $(BUILD)/vmhud_bled_test: vmhud_bled_test.cpp | $(BUILD)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -I../mazda/tools/vmhud_bled -I../firmware/vmhud-esp32-s3/lib/vmhud $^ -o $@ -lz
+
+# vmhud_muxd_test is a HOST binary — exercises TI WL1283 UART HCI mux + @vmhud_le IPC core.
+$(BUILD)/vmhud_muxd_test: vmhud_muxd_test.cpp ../mazda/tools/vmhud_muxd/mux_core.h ../mazda/patches/common/vmhud_mux_ipc.h | $(BUILD)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -I../mazda/tools/vmhud_muxd $< -o $@
 
 # Convenience: `make gsi_test` builds build/gsi_test.
 $(TOOLS): %: $(BUILD)/%

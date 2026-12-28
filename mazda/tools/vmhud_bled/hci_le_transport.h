@@ -13,8 +13,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <time.h>
@@ -24,6 +26,7 @@
 #endif
 
 #include "ble_gatt_server.h"
+#include "common/vmhud_mux_ipc.h"
 
 namespace vmhud_ble {
 
@@ -368,11 +371,42 @@ struct HciCallbacks {
   void (*onConnect)(void *ctx, uint16_t handle) = nullptr;
   void (*onDisconnect)(void *ctx, uint16_t handle, uint8_t reason) = nullptr;
   void (*onAttPdu)(void *ctx, const uint8_t *pdu, size_t len) = nullptr;
+  void (*onLeReady)(void *ctx, bool leOn) = nullptr;
+  void (*onLeYield)(void *ctx, uint8_t reason) = nullptr;
   void (*onLog)(void *ctx, int isError, const char *msg) = nullptr;
 };
 
 class HciLeTransport {
  public:
+  bool openMuxSocket(const char *sockName = VMHUD_MUX_SOCK_NAME) {
+    closePty();
+    if (!sockName || !sockName[0]) return false;
+    struct sockaddr_un addr {};
+    const size_t nlen = strlen(sockName);
+    if (nlen >= sizeof(addr.sun_path) - 1u) return false;
+
+    int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
+    if (fd < 0) return false;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+    addr.sun_family = AF_UNIX;
+    addr.sun_path[0] = '\0';
+    memcpy(addr.sun_path + 1, sockName, nlen);
+    const socklen_t alen =
+        static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + 1u + nlen);
+
+    if (connect(fd, reinterpret_cast<struct sockaddr *>(&addr), alen) != 0) {
+      close(fd);
+      return false;
+    }
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    fd_ = fd;
+    seqpacketMode_ = true;
+    resetSession();
+    return true;
+  }
+
   bool openPty(const char *path) {
     closePty();
     int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
@@ -388,6 +422,7 @@ class HciLeTransport {
       (void)tcsetattr(fd, TCSANOW, &tio);
     }
     fd_ = fd;
+    seqpacketMode_ = false;
     resetSession();
     return true;
   }
@@ -397,10 +432,12 @@ class HciLeTransport {
       close(fd_);
       fd_ = -1;
     }
+    seqpacketMode_ = false;
     resetSession();
   }
 
   int fd() const { return fd_; }
+  bool isSeqpacketMode() const { return seqpacketMode_; }
   bool isConnected() const { return connHandle_ != 0xFFFFu; }
   uint16_t connHandle() const { return connHandle_; }
   bool nonconnSupported() const { return nonconnSupported_; }
@@ -493,19 +530,8 @@ class HciLeTransport {
       *extraReadable = true;
     }
     if (pfds[0].revents & POLLIN) {
-      uint8_t buf[512];
-      for (;;) {
-        ssize_t n = read(fd_, buf, sizeof(buf));
-        if (n > 0) {
-          feedRxBytes(buf, static_cast<size_t>(n));
-        } else if (n == 0) {
-          // On Linux PTYs with non-blocking termios, n == 0 can indicate an
-          // empty buffer rather than hangup; POLLHUP/POLLERR/EIO handle real loss.
-          break;
-        } else {
-          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
-          return false;
-        }
+      if (!drainTransportRx()) {
+        return false;
       }
     }
     flushTxQueue();
@@ -723,8 +749,83 @@ class HciLeTransport {
     wakeBeaconActive_ = false;
   }
 
+  bool drainTransportRx() {
+    if (seqpacketMode_) {
+      uint8_t frame[sizeof(VmhudMuxMsgHdr) + VMHUD_MUX_MAX_PAYLOAD];
+      for (;;) {
+        ssize_t n = recv(fd_, frame, sizeof(frame), MSG_DONTWAIT);
+        if (n > 0) {
+          if (static_cast<size_t>(n) >= sizeof(VmhudMuxMsgHdr)) {
+            VmhudMuxMsgHdr hdr{};
+            memcpy(&hdr, frame, sizeof(hdr));
+            const size_t payLen = static_cast<size_t>(n) - sizeof(hdr);
+            if (hdr.type == VMHUD_MUX_MSG_HCI_PKT && hdr.len <= payLen && hdr.len > 0) {
+              feedRxBytes(frame + sizeof(hdr), hdr.len);
+            } else if (hdr.type == VMHUD_MUX_EVT_LE_READY) {
+              if (cb_.onLeReady) cb_.onLeReady(cb_.ctx, (hdr.flags & 0x01u) != 0);
+            } else if (hdr.type == VMHUD_MUX_EVT_LE_YIELD) {
+              waitCmdAborted_ = true;
+              forceLocalDisconnect(0x16);
+              if (cb_.onLeYield) cb_.onLeYield(cb_.ctx, hdr.flags);
+            }
+          }
+        } else if (n == 0) {
+          return false;
+        } else {
+          if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+          return false;
+        }
+      }
+      return true;
+    }
+
+    uint8_t buf[512];
+    for (;;) {
+      ssize_t n = read(fd_, buf, sizeof(buf));
+      if (n > 0) {
+        feedRxBytes(buf, static_cast<size_t>(n));
+      } else if (n == 0) {
+        // On Linux PTYs with non-blocking termios, n == 0 can indicate an
+        // empty buffer rather than hangup; POLLHUP/POLLERR/EIO handle real loss.
+        break;
+      } else {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) break;
+        return false;
+      }
+    }
+    return true;
+  }
+
   bool writeAll(const uint8_t *buf, size_t len) {
-    if (fd_ < 0) return false;
+    if (fd_ < 0 || !buf || len == 0) return false;
+    if (seqpacketMode_) {
+      if (len > VMHUD_MUX_MAX_PAYLOAD) return false;
+      uint8_t frame[sizeof(VmhudMuxMsgHdr) + VMHUD_MUX_MAX_PAYLOAD];
+      VmhudMuxMsgHdr hdr{};
+      hdr.type = VMHUD_MUX_MSG_HCI_PKT;
+      hdr.flags = 0;
+      hdr.len = static_cast<uint16_t>(len);
+      memcpy(frame, &hdr, sizeof(hdr));
+      memcpy(frame + sizeof(hdr), buf, len);
+#ifdef MSG_NOSIGNAL
+      const int sendFlags = MSG_NOSIGNAL;
+#else
+      const int sendFlags = 0;
+#endif
+      const uint64_t deadline = monotonicMs() + 2000ull;
+      for (;;) {
+        ssize_t w = send(fd_, frame, sizeof(hdr) + len, sendFlags | MSG_DONTWAIT);
+        if (w == static_cast<ssize_t>(sizeof(hdr) + len)) return true;
+        if (w < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+          if (monotonicMs() >= deadline) return false;
+          struct pollfd pfd {fd_, POLLOUT, 0};
+          (void)poll(&pfd, 1, 20);
+          continue;
+        }
+        return false;
+      }
+    }
+
     size_t off = 0;
     const uint64_t deadline = monotonicMs() + 2000ull;
     while (off < len) {
@@ -759,6 +860,7 @@ class HciLeTransport {
     if (plen > 0 && params) memcpy(cmd + 4, params, plen);
 
     waitCmdDone_ = false;
+    waitCmdAborted_ = false;
     waitCmdOpcode_ = opcode;
     waitCmdStatus_ = 0xFF;
     waitCmdRspLen_ = 0;
@@ -766,7 +868,7 @@ class HciLeTransport {
     if (!writeAll(cmd, 4u + plen)) return false;
 
     const uint64_t deadline = monotonicMs() + 4500ull;
-    while (!waitCmdDone_) {
+    while (!waitCmdDone_ && !waitCmdAborted_) {
       uint64_t now = monotonicMs();
       if (now >= deadline) return false;
       int rem = static_cast<int>(deadline - now);
@@ -779,17 +881,10 @@ class HciLeTransport {
       }
       if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return false;
       if (pfd.revents & POLLIN) {
-        uint8_t rx[512];
-        for (;;) {
-          ssize_t n = read(fd_, rx, sizeof(rx));
-          if (n > 0) {
-            feedRxBytes(rx, static_cast<size_t>(n));
-          } else {
-            break;
-          }
-        }
+        if (!drainTransportRx()) return false;
       }
     }
+    if (waitCmdAborted_) return false;
 
     if (outStatus) *outStatus = waitCmdStatus_;
     if (outRsp && outRspLen) {
@@ -1018,6 +1113,7 @@ class HciLeTransport {
   }
 
   int fd_ = -1;
+  bool seqpacketMode_ = false;
   HciCallbacks cb_{};
   char advName_[24] = "VIETMAP-HUD-H50";
   uint16_t connHandle_ = 0xFFFFu;
@@ -1045,6 +1141,7 @@ class HciLeTransport {
   uint8_t l2capBuf_[300]{};
 
   bool waitCmdDone_ = false;
+  bool waitCmdAborted_ = false;
   uint16_t waitCmdOpcode_ = 0;
   uint8_t waitCmdStatus_ = 0;
   uint8_t waitCmdRsp_[64]{};

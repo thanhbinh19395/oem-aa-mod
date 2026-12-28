@@ -738,6 +738,11 @@ collect_diag_logs() {
   mkdir -p "${DIAG_DIR}"
   # Clear stale logs from earlier Get Log runs so missing runtime files stay obvious.
   rm -f "${DIAG_DIR}"/*
+  # Ask vmhud_muxd for a fresh on-demand status snapshot before copying.
+  if [ -f /tmp/vmhud-ble/mux.pid ]; then
+    mux_pid=$(cat /tmp/vmhud-ble/mux.pid 2>/dev/null)
+    [ -n "$mux_pid" ] && kill -USR2 "$mux_pid" 2>/dev/null && sleep 1
+  fi
   cp -f /tmp/carplay_bridge.log "${DIAG_DIR}/carplay_bridge.log" 2>/dev/null || true
   cp -f /tmp/vmhud_bled_daemon.log "${DIAG_DIR}/vmhud_bled_daemon.log" 2>/dev/null || true
   cp -f /tmp/vmhud_bled_daemon.prev.log "${DIAG_DIR}/vmhud_bled_daemon.prev.log" 2>/dev/null || true
@@ -749,7 +754,7 @@ collect_diag_logs() {
   tail -n 400 /var/log/messages /tmp/messages 2>/dev/null > "${DIAG_DIR}/cmu_messages.log" 2>/dev/null || true
   {
     echo "=== DATE ==="; date
-    echo "=== PS ==="; ps w | grep -E "jciCARPLAY|splim_seriald|vmhud_bled|tpmsbt|bds|jciAAPA|jcinavi|aap_service"
+    echo "=== PS ==="; ps w | grep -E "jciCARPLAY|splim_seriald|vmhud_bled|vmhud_muxd|tpmsbt|bds|jciAAPA|jcinavi|aap_service"
     echo "=== VMHUD-BLE ==="
     ls -la /data_persist/vmhud-ble /tmp/vmhud-ble 2>/dev/null
     echo "boot_strikes=$(cat /data_persist/vmhud-ble/boot_strikes 2>/dev/null)"
@@ -892,7 +897,7 @@ then
   # ============================================================
   HAS_CMU_BLE=0
   if [ -f "${MYDIR}/vmhud_bled" ] &&
-     [ -f "${MYDIR}/tpmsbt" ] &&
+     { [ -f "${MYDIR}/vmhud_muxd" ] || [ -f "${MYDIR}/tpmsbt" ]; } &&
      [ -f "${MYDIR}/vmhud_ble_before_bds.sh" ] &&
      [ -f "${MYDIR}/vmhud_ble_early.sh" ] &&
      [ -f "${MYDIR}/vmhud_ble_start.sh" ]; then
@@ -976,10 +981,17 @@ then
         echo "--- installing on-CMU BLE bridge (vmhud-ble) ---"
         BLE_DIR="/data_persist/vmhud-ble"
         mkdir -p "$BLE_DIR"
-        cp "${MYDIR}/tpmsbt" "${BLE_DIR}/tpmsbt"
+        if [ -f "${MYDIR}/vmhud_muxd" ]; then
+          cp "${MYDIR}/vmhud_muxd" "${BLE_DIR}/vmhud_muxd"
+          chmod 0755 "${BLE_DIR}/vmhud_muxd"
+        fi
+        if [ -f "${MYDIR}/tpmsbt" ]; then
+          cp "${MYDIR}/tpmsbt" "${BLE_DIR}/tpmsbt"
+          chmod 0755 "${BLE_DIR}/tpmsbt"
+        fi
         cp "${MYDIR}/vmhud_bled" "${BLE_DIR}/vmhud_bled"
         cp "${MYDIR}/vmhud_ble_early.sh" "${BLE_DIR}/early.sh"
-        chmod 0755 "${BLE_DIR}/tpmsbt" "${BLE_DIR}/vmhud_bled"
+        chmod 0755 "${BLE_DIR}/vmhud_bled"
         chmod 0644 "${BLE_DIR}/early.sh"
         printf '0\n' > "${BLE_DIR}/boot_strikes"
         : > "${BLE_DIR}/enable-auto"

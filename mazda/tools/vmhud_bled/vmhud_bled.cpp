@@ -295,6 +295,7 @@ struct DaemonCtx {
   bool                       ipcDirty = false;
   bool                       tmpDirty[5] = {};
   bool                       needReAdv = false;
+  bool                       muxLeReady = false;
 };
 
 bool pushIpcSnapshot(DaemonCtx *d) {
@@ -642,6 +643,26 @@ void cbHciDisconnect(void *ctx, uint16_t handle, uint8_t reason) {
   }
 }
 
+void cbMuxLeReady(void *ctx, bool leOn) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  bledLogf(0, "MUX EVT LE_READY (le_on=%d)", leOn ? 1 : 0);
+  if (d) {
+    d->muxLeReady = true;
+    if (d->hci && !d->hci->isConnected()) {
+      d->needReAdv = true;
+    }
+  }
+}
+
+void cbMuxLeYield(void *ctx, uint8_t reason) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  bledLogf(0, "MUX EVT LE_YIELD (reason=%u)", static_cast<unsigned>(reason));
+  if (d) {
+    d->muxLeReady = false;
+    d->needReAdv = false;
+  }
+}
+
 void cbHciAttPdu(void *ctx, const uint8_t *pdu, size_t len) {
   auto *d = static_cast<DaemonCtx *>(ctx);
   if (g_debugEnabled && pdu && len >= 1u) {
@@ -733,6 +754,8 @@ int main(int argc, char **argv) {
   hcb.onConnect = cbHciConnect;
   hcb.onDisconnect = cbHciDisconnect;
   hcb.onAttPdu = cbHciAttPdu;
+  hcb.onLeReady = cbMuxLeReady;
+  hcb.onLeYield = cbMuxLeYield;
   hcb.onLog = cbLog;
   hci.setCallbacks(hcb);
 
@@ -757,24 +780,36 @@ int main(int argc, char **argv) {
   ecb.onLog = cbLog;
   engine.setCallbacks(ecb);
 
-  if (!hci.openPty(ttyLePath)) {
-    bledLogf(1, "Cannot open dedicated LE PTY %s: %s", ttyLePath, strerror(errno));
+  bool opened = false;
+  const bool wantMuxSock = (ttyLePath[0] == '@');
+  if (wantMuxSock) {
+    opened = hci.openMuxSocket(ttyLePath + 1);
+  } else {
+    opened = hci.openPty(ttyLePath);
+  }
+  if (!opened) {
+    bledLogf(1, "Cannot open LE transport %s: %s", ttyLePath, strerror(errno));
     closeCanSocket();
     closeWakeSocket();
     releaseLock();
     return 1;
   }
 
-  if (!hci.initControllerAndAdvertise("VIETMAP-HUD-H50")) {
-    bledLogf(1, "HCI LE initialization failed on %s", ttyLePath);
-    hci.closePty();
-    closeCanSocket();
-    closeWakeSocket();
-    releaseLock();
-    return 1;
+  if (hci.isSeqpacketMode()) {
+    // Event-driven @vmhud_le mode: vmhud_muxd pushes EVT_LE_READY / EVT_LE_YIELD.
+    // Wait for initial EVT_LE_READY (or process it in the main poll loop).
+    fprintf(stderr, "[VMHUD-BLE] CONNECTED to %s (event-driven), waiting for LE_READY\n", ttyLePath);
+  } else {
+    if (!hci.initControllerAndAdvertise("VIETMAP-HUD-H50")) {
+      bledLogf(1, "HCI LE initialization failed on %s", ttyLePath);
+      hci.closePty();
+      closeCanSocket();
+      closeWakeSocket();
+      releaseLock();
+      return 1;
+    }
+    fprintf(stderr, "[VMHUD-BLE] ADVERTISING VIETMAP-HUD-H50 on %s\n", ttyLePath);
   }
-
-  fprintf(stderr, "[VMHUD-BLE] ADVERTISING VIETMAP-HUD-H50 on %s\n", ttyLePath);
 
   bool shimBaselineSet = false;
   uint64_t lastShimLeYields = 0;
@@ -784,7 +819,7 @@ int main(int argc, char **argv) {
   bool waitingLeReady = false;
   int reAdvFailCount = 0;
   int ghostHandleStrikes = 0;
-  {
+  if (!hci.isSeqpacketMode()) {
     vmhud_ble::ShimStatus initSt{};
     if (vmhud_ble::readShimStatus(kShimJsonPath, initSt) && initSt.valid) {
       shimBaselineSet = true;
@@ -795,7 +830,7 @@ int main(int argc, char **argv) {
 
   while (!g_stop) {
     int pollMs = engine.nextPollTimeoutMs(vmhud_ble::monotonicMs());
-    if (!hci.isConnected() && (dctx.needReAdv || waitingLeReady) && pollMs > 250) {
+    if (!hci.isSeqpacketMode() && !hci.isConnected() && (dctx.needReAdv || waitingLeReady) && pollMs > 250) {
       pollMs = 250;
     }
     bool canReady = false;
@@ -808,6 +843,29 @@ int main(int argc, char **argv) {
     }
     const uint64_t nowMs = vmhud_ble::monotonicMs();
     engine.tick(nowMs);
+
+    if (hci.isSeqpacketMode()) {
+      // Event-driven @vmhud_le mode: zero shim.json polling!
+      if (hci.isConnected()) {
+        dctx.needReAdv = false;
+        reAdvFailCount = 0;
+      } else if (!g_stop && dctx.muxLeReady && dctx.needReAdv && nowMs >= reAdvRetryAtMs) {
+        if (hci.initControllerAndAdvertise("VIETMAP-HUD-H50")) {
+          dctx.needReAdv = false;
+          reAdvFailCount = 0;
+          bledLogf(0, "ADVERTISING VIETMAP-HUD-H50 on %s", ttyLePath);
+          fprintf(stderr, "[VMHUD-BLE] ADVERTISING VIETMAP-HUD-H50 on %s\n", ttyLePath);
+        } else if (dctx.muxLeReady) {
+          ++reAdvFailCount;
+          reAdvRetryAtMs = nowMs + 1500ull;
+          bledLogf(1, "Failed to arm LE advertising on %s (attempt %d/5)", ttyLePath, reAdvFailCount);
+          if (reAdvFailCount >= 5) {
+            g_stop = 1;
+          }
+        }
+      }
+      continue;
+    }
 
     if (hci.isConnected()) {
       dctx.needReAdv = false;
