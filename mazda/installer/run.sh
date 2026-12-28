@@ -736,6 +736,8 @@ check_bds_uart_ok() {
 collect_diag_logs() {
   DIAG_DIR="${MYDIR}/logs/diag"
   mkdir -p "${DIAG_DIR}"
+  # Clear stale logs from earlier Get Log runs so missing runtime files stay obvious.
+  rm -f "${DIAG_DIR}"/*
   cp -f /tmp/carplay_bridge.log "${DIAG_DIR}/carplay_bridge.log" 2>/dev/null || true
   cp -f /tmp/vmhud_bled_daemon.log "${DIAG_DIR}/vmhud_bled_daemon.log" 2>/dev/null || true
   cp -f /tmp/vmhud_bled_daemon.prev.log "${DIAG_DIR}/vmhud_bled_daemon.prev.log" 2>/dev/null || true

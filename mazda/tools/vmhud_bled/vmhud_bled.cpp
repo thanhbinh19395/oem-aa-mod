@@ -294,6 +294,7 @@ struct DaemonCtx {
   VmhudIpcPacket             ipcState;
   bool                       ipcDirty = false;
   bool                       tmpDirty[5] = {};
+  bool                       needReAdv = false;
 };
 
 bool pushIpcSnapshot(DaemonCtx *d) {
@@ -624,6 +625,7 @@ void cbCphLogSub(void *ctx, uint16_t cccd) {
 void cbHciConnect(void *ctx, uint16_t handle) {
   auto *d = static_cast<DaemonCtx *>(ctx);
   bledLogf(0, "CONNECTED handle=0x%03x", handle);
+  if (d) d->needReAdv = false;
   if (d && d->gatt) d->gatt->resetConnectionState();
   if (d && d->engine) d->engine->onBleConnect(vmhud_ble::monotonicMs());
 }
@@ -633,11 +635,10 @@ void cbHciDisconnect(void *ctx, uint16_t handle, uint8_t reason) {
   bledLogf(0, "DISCONNECTED handle=0x%03x reason=0x%02x", handle, reason);
   if (d && d->gatt) d->gatt->resetConnectionState();
   if (d && d->engine) d->engine->onBleDisconnect(vmhud_ble::monotonicMs());
-  if (d && d->hci && !g_stop) {
-    if (!d->hci->startConnectableAdvertising()) {
-      bledLogf(1, "Failed to restart advertising after disconnect");
-      g_stop = 1;
-    }
+  if (d && !g_stop) {
+    // Defer LE re-enable & re-advertising to the main loop so we exit feedRxBytes()
+    // cleanly and wait for tpmsbt's shim.json le_ready=1 if LE was yielded.
+    d->needReAdv = true;
   }
 }
 
@@ -775,8 +776,27 @@ int main(int argc, char **argv) {
 
   fprintf(stderr, "[VMHUD-BLE] ADVERTISING VIETMAP-HUD-H50 on %s\n", ttyLePath);
 
+  bool shimBaselineSet = false;
+  uint64_t lastShimLeYields = 0;
+  uint64_t lastShimBdsResets = 0;
+  uint64_t lastShimCheckMs = 0;
+  uint64_t reAdvRetryAtMs = 0;
+  bool waitingLeReady = false;
+  int reAdvFailCount = 0;
+  {
+    vmhud_ble::ShimStatus initSt{};
+    if (vmhud_ble::readShimStatus(kShimJsonPath, initSt) && initSt.valid) {
+      shimBaselineSet = true;
+      lastShimLeYields = initSt.leYields;
+      lastShimBdsResets = initSt.bdsResets;
+    }
+  }
+
   while (!g_stop) {
-    const int pollMs = engine.nextPollTimeoutMs(vmhud_ble::monotonicMs());
+    int pollMs = engine.nextPollTimeoutMs(vmhud_ble::monotonicMs());
+    if (!hci.isConnected() && (dctx.needReAdv || waitingLeReady) && pollMs > 250) {
+      pollMs = 250;
+    }
     bool canReady = false;
     if (!hci.pollOnce(pollMs, g_canFd, &canReady)) {
       bledLogf(1, "LE transport lost on %s", ttyLePath);
@@ -785,7 +805,78 @@ int main(int argc, char **argv) {
     if (canReady) {
       drainCanSocket(engine);
     }
-    engine.tick(vmhud_ble::monotonicMs());
+    const uint64_t nowMs = vmhud_ble::monotonicMs();
+    engine.tick(nowMs);
+
+    if (hci.isConnected()) {
+      dctx.needReAdv = false;
+      waitingLeReady = false;
+      reAdvFailCount = 0;
+    } else if (!g_stop) {
+      const bool shouldCheckShim =
+          dctx.needReAdv || waitingLeReady || (nowMs - lastShimCheckMs) >= 1500ull;
+      if (shouldCheckShim) {
+        lastShimCheckMs = nowMs;
+        vmhud_ble::ShimStatus st{};
+        const bool hasShim = vmhud_ble::readShimStatus(kShimJsonPath, st) && st.valid;
+
+        if (hasShim) {
+          if (st.leReady == 0) {
+            dctx.needReAdv = true;
+            if (!waitingLeReady) {
+              waitingLeReady = true;
+              bledLogf(0, "LE yielded by mux (le_ready=0, le_on=%d, yields=%llu), waiting",
+                       st.leOn, static_cast<unsigned long long>(st.leYields));
+            }
+          } else {
+            const bool yieldsChanged = shimBaselineSet && (st.leYields != lastShimLeYields);
+            const bool resetsChanged = shimBaselineSet && (st.bdsResets != lastShimBdsResets);
+            if (st.leOn == 0 || yieldsChanged || resetsChanged) {
+              if (!dctx.needReAdv) {
+                bledLogf(0, "LE radio needs re-arm (le_on=%d yields=%llu->%llu resets=%llu->%llu)",
+                         st.leOn,
+                         static_cast<unsigned long long>(lastShimLeYields),
+                         static_cast<unsigned long long>(st.leYields),
+                         static_cast<unsigned long long>(lastShimBdsResets),
+                         static_cast<unsigned long long>(st.bdsResets));
+              }
+              dctx.needReAdv = true;
+            }
+            lastShimLeYields = st.leYields;
+            lastShimBdsResets = st.bdsResets;
+            shimBaselineSet = true;
+          }
+        }
+
+        const bool canReAdvNow = (!hasShim || st.leReady == 1);
+        if (dctx.needReAdv && canReAdvNow && nowMs >= reAdvRetryAtMs) {
+          if (hci.initControllerAndAdvertise(nullptr)) {
+            dctx.needReAdv = false;
+            waitingLeReady = false;
+            reAdvFailCount = 0;
+            vmhud_ble::ShimStatus postSt{};
+            if (vmhud_ble::readShimStatus(kShimJsonPath, postSt) && postSt.valid) {
+              shimBaselineSet = true;
+              lastShimLeYields = postSt.leYields;
+              lastShimBdsResets = postSt.bdsResets;
+            }
+            bledLogf(0, "Re-armed LE advertising (yields=%llu resets=%llu)",
+                     static_cast<unsigned long long>(lastShimLeYields),
+                     static_cast<unsigned long long>(lastShimBdsResets));
+            fprintf(stderr, "[VMHUD-BLE] RE-ADVERTISING VIETMAP-HUD-H50 (yields=%llu resets=%llu)\n",
+                    static_cast<unsigned long long>(lastShimLeYields),
+                    static_cast<unsigned long long>(lastShimBdsResets));
+          } else {
+            ++reAdvFailCount;
+            reAdvRetryAtMs = nowMs + 1500ull;
+            bledLogf(1, "Failed to re-arm LE advertising (attempt %d/5)", reAdvFailCount);
+            if (reAdvFailCount >= 5) {
+              g_stop = 1;
+            }
+          }
+        }
+      }
+    }
   }
 
   hci.stopAdvertising();

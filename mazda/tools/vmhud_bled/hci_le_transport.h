@@ -58,32 +58,99 @@ inline uint64_t monotonicMs() {
 #endif
 }
 
+static constexpr int kBootStrikeLimit = 5;
+
+struct ShimStatus {
+  bool     valid = false;
+  int      leReady = 0;
+  int      leOn = 0;
+  uint64_t leYields = 0;
+  uint64_t bdsResets = 0;
+};
+
+inline bool extractJsonUint64(const char *json, const char *key, uint64_t &outVal) {
+  if (!json || !key) return false;
+  const char *p = strstr(json, key);
+  if (!p) return false;
+  p += strlen(key);
+  while (*p == ' ' || *p == '\t') ++p;
+  if (*p < '0' || *p > '9') return false;
+  char *end = nullptr;
+  unsigned long long v = strtoull(p, &end, 10);
+  if (end == p) return false;
+  outVal = static_cast<uint64_t>(v);
+  return true;
+}
+
+inline bool parseShimStatusJson(const char *json, ShimStatus &out) {
+  out = ShimStatus{};
+  if (!json || !json[0]) return false;
+  uint64_t leReady = 0;
+  uint64_t leOn = 0;
+  if (!extractJsonUint64(json, "\"le_ready\":", leReady) ||
+      !extractJsonUint64(json, "\"le_on\":", leOn)) {
+    return false;
+  }
+  out.leReady = (leReady != 0) ? 1 : 0;
+  out.leOn = (leOn != 0) ? 1 : 0;
+  (void)extractJsonUint64(json, "\"le_yields\":", out.leYields);
+  (void)extractJsonUint64(json, "\"bds_resets\":", out.bdsResets);
+  out.valid = true;
+  return true;
+}
+
+inline bool readShimStatus(const char *path, ShimStatus &out) {
+  out = ShimStatus{};
+  if (!path || !path[0]) return false;
+  int fd = open(path, O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  char buf[2048];
+  ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+  close(fd);
+  if (n <= 0) return false;
+  buf[n] = '\0';
+  return parseShimStatusJson(buf, out);
+}
+
+inline int readBootStrikeValue(const char *path) {
+  int cur = 0;
+  int rfd = open(path, O_RDONLY | O_CLOEXEC);
+  if (rfd >= 0) {
+    char buf[32];
+    ssize_t n = read(rfd, buf, sizeof(buf) - 1u);
+    close(rfd);
+    if (n > 0) {
+      buf[n] = '\0';
+      char *end = nullptr;
+      long v = strtol(buf, &end, 10);
+      if (end != buf && v >= 0 && v < 1000) {
+        cur = static_cast<int>(v);
+      }
+    }
+  }
+  return cur;
+}
+
 inline int runBootStrike(int argc, char **argv) {
   if (argc < 4 || !argv[2] || !argv[2][0] || !argv[3]) {
-    fprintf(stderr, "Usage: %s --boot-strike <path> <inc|clear>\n", argv[0]);
+    fprintf(stderr, "Usage: %s --boot-strike <path> <check|inc|clear>\n", argv[0]);
     return 1;
   }
   const char *path = argv[2];
   const char *op = argv[3];
   int nextVal = 0;
 
-  if (strcmp(op, "inc") == 0) {
-    int cur = 0;
-    int rfd = open(path, O_RDONLY | O_CLOEXEC);
-    if (rfd >= 0) {
-      char buf[32];
-      ssize_t n = read(rfd, buf, sizeof(buf) - 1u);
-      close(rfd);
-      if (n > 0) {
-        buf[n] = '\0';
-        char *end = nullptr;
-        long v = strtol(buf, &end, 10);
-        if (end != buf && v >= 0 && v < 1000) {
-          cur = static_cast<int>(v);
-        }
-      }
+  if (strcmp(op, "check") == 0) {
+    const int cur = readBootStrikeValue(path);
+    if (cur >= kBootStrikeLimit) {
+      printf("SKIP %d\n", cur);
+      return 2;
     }
-    if (cur >= 2) {
+    printf("%d\n", cur);
+    return 0;
+  } else if (strcmp(op, "inc") == 0) {
+    const int cur = readBootStrikeValue(path);
+    if (cur >= kBootStrikeLimit) {
       printf("SKIP %d\n", cur);
       return 2;
     }
@@ -351,15 +418,27 @@ class HciLeTransport {
         if (h4Pos_ + plen > sizeof(h4Buf_)) {
           h4State_ = 0;
         } else if (plen == 0) {
-          dispatchH4Packet();
+          const uint8_t pktType = h4Type_;
+          const size_t pktLen = h4Pos_;
+          uint8_t pktCopy[sizeof(h4Buf_)];
+          memcpy(pktCopy, h4Buf_, pktLen);
           h4State_ = 0;
+          h4Pos_ = 0;
+          h4Need_ = 0;
+          dispatchH4Packet(pktType, pktCopy, pktLen);
         } else {
           h4Need_ = h4Pos_ + plen;
           h4State_ = 2;
         }
       } else if (h4State_ == 2 && h4Pos_ == h4Need_) {
-        dispatchH4Packet();
+        const uint8_t pktType = h4Type_;
+        const size_t pktLen = h4Pos_;
+        uint8_t pktCopy[sizeof(h4Buf_)];
+        memcpy(pktCopy, h4Buf_, pktLen);
         h4State_ = 0;
+        h4Pos_ = 0;
+        h4Need_ = 0;
+        dispatchH4Packet(pktType, pktCopy, pktLen);
       }
     }
   }
@@ -723,8 +802,14 @@ class HciLeTransport {
         return;
       }
       if (plen == 0) {
-        dispatchH4Packet();
+        const uint8_t pktType = h4Type_;
+        const size_t pktLen = h4Pos_;
+        uint8_t pktCopy[sizeof(h4Buf_)];
+        memcpy(pktCopy, h4Buf_, pktLen);
         h4State_ = 0;
+        h4Pos_ = 0;
+        h4Need_ = 0;
+        dispatchH4Packet(pktType, pktCopy, pktLen);
       } else {
         h4Need_ = h4Pos_ + plen;
         h4State_ = 2;
@@ -733,22 +818,30 @@ class HciLeTransport {
     }
 
     if (h4State_ == 2 && h4Pos_ == h4Need_) {
-      dispatchH4Packet();
+      const uint8_t pktType = h4Type_;
+      const size_t pktLen = h4Pos_;
+      uint8_t pktCopy[sizeof(h4Buf_)];
+      memcpy(pktCopy, h4Buf_, pktLen);
       h4State_ = 0;
+      h4Pos_ = 0;
+      h4Need_ = 0;
+      dispatchH4Packet(pktType, pktCopy, pktLen);
     }
   }
 
-  void dispatchH4Packet() {
-    if (h4Type_ == kH4Event) {
-      handleHciEvent(h4Buf_[0], h4Buf_ + 2, h4Buf_[1]);
-    } else if (h4Type_ == kH4Acl) {
-      const uint16_t hf = static_cast<uint16_t>(h4Buf_[0]) |
-                          (static_cast<uint16_t>(h4Buf_[1]) << 8);
+  void dispatchH4Packet(uint8_t type, const uint8_t *buf, size_t len) {
+    if (type == kH4Event) {
+      if (len < 2u) return;
+      handleHciEvent(buf[0], buf + 2, buf[1]);
+    } else if (type == kH4Acl) {
+      if (len < 4u) return;
+      const uint16_t hf = static_cast<uint16_t>(buf[0]) |
+                          (static_cast<uint16_t>(buf[1]) << 8);
       const uint16_t h = hf & 0x0FFFu;
       const uint8_t pb = static_cast<uint8_t>((hf >> 12) & 0x03u);
-      const size_t dlen = static_cast<size_t>(h4Buf_[2]) |
-                          (static_cast<size_t>(h4Buf_[3]) << 8);
-      handleAclData(h, pb, h4Buf_ + 4, dlen);
+      const size_t dlen = static_cast<size_t>(buf[2]) |
+                          (static_cast<size_t>(buf[3]) << 8);
+      handleAclData(h, pb, buf + 4, dlen);
     }
   }
 

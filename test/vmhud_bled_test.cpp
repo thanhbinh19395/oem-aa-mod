@@ -793,22 +793,29 @@ void testBootStrikeHelper() {
 
   char prog[] = "vmhud_bled";
   char cmd[] = "--boot-strike";
+  char opChk[] = "check";
   char opInc[] = "inc";
   char opClr[] = "clear";
+  char *argvChk[] = {prog, cmd, path, opChk};
   char *argvInc[] = {prog, cmd, path, opInc};
   char *argvClr[] = {prog, cmd, path, opClr};
 
-  assert(vmhud_ble::runBootStrike(4, argvInc) == 0);  // 0 -> 1
-  assert(vmhud_ble::runBootStrike(4, argvInc) == 0);  // 1 -> 2
-  assert(vmhud_ble::runBootStrike(4, argvInc) == 2);  // >= 2 -> skip
+  assert(vmhud_ble::runBootStrike(4, argvChk) == 0);  // absent -> 0
+  for (int i = 0; i < vmhud_ble::kBootStrikeLimit; ++i) {
+    assert(vmhud_ble::runBootStrike(4, argvChk) == 0);
+    assert(vmhud_ble::runBootStrike(4, argvInc) == 0);
+  }
+  assert(vmhud_ble::runBootStrike(4, argvChk) == 2);  // >= limit -> skip
+  assert(vmhud_ble::runBootStrike(4, argvInc) == 2);  // >= limit -> skip
 
   FILE *f = fopen(path, "r");
   assert(f != nullptr);
   int val = -1;
-  assert(fscanf(f, "%d", &val) == 1 && val == 2);
+  assert(fscanf(f, "%d", &val) == 1 && val == vmhud_ble::kBootStrikeLimit);
   fclose(f);
 
   assert(vmhud_ble::runBootStrike(4, argvClr) == 0);  // -> 0
+  assert(vmhud_ble::runBootStrike(4, argvChk) == 0);
   f = fopen(path, "r");
   assert(f != nullptr);
   val = -1;
@@ -817,6 +824,38 @@ void testBootStrikeHelper() {
 
   unlink(path);
   printf("  [PASS] testBootStrikeHelper\n");
+}
+
+void testShimStatusParsing() {
+  const char *activeJson =
+      "{\"version\":\"2.1.4\",\"pid\":2415,\"bds_resets\":3,\"le_yields\":2,"
+      "\"bds_ready\":1,\"le_ready\":1,\"le_on\":0}";
+  vmhud_ble::ShimStatus st{};
+  assert(vmhud_ble::parseShimStatusJson(activeJson, st));
+  assert(st.valid);
+  assert(st.leReady == 1);
+  assert(st.leOn == 0);
+  assert(st.leYields == 2u);
+  assert(st.bdsResets == 3u);
+
+  // Missing required fields -> invalid
+  vmhud_ble::ShimStatus bad{};
+  assert(!vmhud_ble::parseShimStatusJson("{\"bds_ready\":1}", bad));
+  assert(!bad.valid);
+
+  // File round-trip
+  char path[128];
+  snprintf(path, sizeof(path), "/tmp/vmhud_shim_test_%d.json", static_cast<int>(getpid()));
+  FILE *f = fopen(path, "w");
+  assert(f != nullptr);
+  fputs("{\"le_ready\":0,\"le_on\":0,\"le_yields\":5,\"bds_resets\":4}", f);
+  fclose(f);
+  vmhud_ble::ShimStatus fromFile{};
+  assert(vmhud_ble::readShimStatus(path, fromFile));
+  assert(fromFile.valid && fromFile.leReady == 0 && fromFile.leOn == 0);
+  assert(fromFile.leYields == 5u && fromFile.bdsResets == 4u);
+  unlink(path);
+  printf("  [PASS] testShimStatusParsing\n");
 }
 
 void testHciFeedRxBytesBackToBack() {
@@ -1208,6 +1247,7 @@ int main() {
   testDeflateRawAndCompressedLogTransfer();
   testH50LaneGuidanceEndToEnd();
   testBootStrikeHelper();
+  testShimStatusParsing();
   testHciFeedRxBytesBackToBack();
   testNextPollTimeoutAdaptive();
   testVmhudIpcPacketValidationAndRoundTrip();

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Preflight UART HCI mux setup before bds starts.
-# Includes a 2-strike deadman switch so two consecutive failed boots auto-bypass
+# Includes a 5-strike deadman switch so five consecutive failed boots auto-bypass
 # the mux and leave stock /jci/bds/BdsConfiguration.xml completely untouched.
 
 base=/data_persist/vmhud-ble
@@ -27,14 +27,14 @@ skip() {
 [ -c "$physical" ] || skip "radio UART missing"
 [ ! -e /tmp/bds_ready_flag ] || skip "bds already initialized"
 
-# Anti-bootloop deadman switch: allow at most 2 consecutive unconfirmed boots.
-# Uses vmhud_bled --boot-strike for surgical fsync instead of system-wide sync.
-next_strikes=$("$base/vmhud_bled" --boot-strike "$base/boot_strikes" inc)
+# Anti-bootloop deadman switch pre-check (read-only): if 5 consecutive boots
+# failed to reach bds_ready, bypass before touching the radio UART.
+"$base/vmhud_bled" --boot-strike "$base/boot_strikes" check >/dev/null
 strike_rc=$?
 if [ "$strike_rc" -eq 2 ]; then
-    skip "boot_strikes >= 2 (auto-disabled to prevent bootloop)"
+    skip "boot_strikes >= 5 (auto-disabled to prevent bootloop)"
 elif [ "$strike_rc" -ne 0 ]; then
-    skip "cannot persist boot_strikes guard"
+    skip "cannot read boot_strikes guard"
 fi
 
 if pidof bds >/dev/null 2>&1 ||
@@ -95,6 +95,18 @@ esac
 if ! chown cmu "$pty"; then
     kill "$mux_pid" 2>/dev/null
     skip "cannot grant cmu access to BDS PTY"
+fi
+
+# Only increment boot_strikes right before bind-mounting BdsConfiguration.xml
+# so harmless preflight skips never burn strikes.
+next_strikes=$("$base/vmhud_bled" --boot-strike "$base/boot_strikes" inc)
+strike_rc=$?
+if [ "$strike_rc" -eq 2 ]; then
+    kill "$mux_pid" 2>/dev/null
+    skip "boot_strikes >= 5 (auto-disabled to prevent bootloop)"
+elif [ "$strike_rc" -ne 0 ]; then
+    kill "$mux_pid" 2>/dev/null
+    skip "cannot persist boot_strikes guard"
 fi
 
 if ! mount --bind "$run/BdsConfiguration.xml" "$config"; then
