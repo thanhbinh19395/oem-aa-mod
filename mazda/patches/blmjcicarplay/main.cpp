@@ -17,7 +17,6 @@
 // impls, so any other process that happens to inherit LD_PRELOAD is unaffected).
 
 #include "patch.h"
-#include "common/config.h"   // runtime libpatch.conf (carplay_* keys)
 
 #include <dlfcn.h>
 #include <execinfo.h>
@@ -162,21 +161,6 @@ static void on_load(void)
         }
     }
     install_fatal_handler();
-
-    // Read libpatch-carplay.conf (sibling of this .so, e.g.
-    // /data_persist/oem-aa-mod/) once, now, so the carplay_* feature gates are
-    // settled before the first CarPlay session arms the HUD sender. Missing
-    // file/keys fall back to the compiled-in defaults. &on_load is an address
-    // in this .so, used to locate our own directory. Wrapped: an exception
-    // escaping a library constructor would std::terminate the launcher, so on
-    // any error we keep the defaults.
-    try {
-        libpatch_config::load(reinterpret_cast<const void *>(&on_load),
-                              libpatch_config::kCarplayConfigFile);
-    } catch (...) {
-        LOGE("config: load threw — keeping defaults (must never escape "
-             "the library constructor)");
-    }
 
     LOGD("=== loaded into jciCARPLAY launcher pid=%d ppid=%d (CarPlay->HUD bridge, FW 74.00.324) ===",
          (int)getpid(), (int)getppid());

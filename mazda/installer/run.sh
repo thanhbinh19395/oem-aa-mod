@@ -761,7 +761,7 @@ collect_diag_logs() {
     echo "bds_mount=$(grep BdsConfiguration /proc/mounts 2>/dev/null)"
     echo "shim.json: $(cat /tmp/vmhud-ble/shim.json 2>/dev/null)"
     echo "=== LIBS ==="; ls -la "${MOD_DIR}/" 2>/dev/null
-    echo "=== CONF ==="; cat "${MOD_DIR}/libpatch-carplay.conf" 2>/dev/null; echo "---"; cat "${MOD_DIR}/libpatch.conf" 2>/dev/null
+    echo "=== CONF ==="; cat "${MOD_DIR}/libpatch.conf" 2>/dev/null
     echo "=== /tmp STATE ==="
     for f in /tmp/vmnav /tmp/splim /tmp/splim_over /tmp/vmnextsplim; do
       echo "--- $f ---"
@@ -946,7 +946,7 @@ then
   if includes_carplay
   then
     cp "${MYDIR}/libpatch-blmjcicarplay.so" "${MOD_DIR}/" && echo "libpatch-blmjcicarplay.so has been copied"
-    cp "${MYDIR}/resources/libpatch-carplay.conf" "${MOD_DIR}/" && echo "libpatch-carplay.conf has been copied"
+    rm -f "${MOD_DIR}/libpatch-carplay.conf"
   fi
   # Audio Off fallback (svcjcimmui) applies to both AA and CarPlay disconnect
   # paths; it reads fallback_audio_off from libpatch.conf.

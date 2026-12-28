@@ -32,9 +32,8 @@ PATCHES := blmjciaapa svcjcinavi aap_service blmjcicarplay svcjcimmui
 # gen_patch_rules below). Leave a patch out of this list to build it with just
 # the common flags.
 #
-# blmjcicarplay has no per-patch defines: former build-time feature switches
-# are now RUNTIME keys in libpatch-carplay.conf (carplay_speed_limit, carplay_vn_normalize)
-# — one binary, configured on-device.
+# blmjcicarplay has no per-patch defines or runtime config file: all CarPlay HUD
+# features (VN transliteration, speed limit, next speed limit, VietMap nav) are always enabled.
 # Diagnostic dumps ([CP-NAV], [CP-MSG]) and HUD turn debug overlays are toggled at runtime via CarPlay Helper.
 
 # pkg-config wrapper pointed at the device's sysroot so it resolves

@@ -24,7 +24,6 @@
 
 #include "patch.h"
 #include "oem/libjcidbus.h"
-#include "common/config.h"      // runtime libpatch-carplay.conf (carplay_* keys)
 #include "common/thread_util.h" // preload_thread_create (256 KiB bounded stack)
 
 #include <atomic>
@@ -232,8 +231,7 @@ bool  g_cp_subscribed = false;
 void cp_hmi_err(void *conn, void *closure)
 { (void)conn; (void)closure; LOGW("carplay_status: HMI bus error cb (non-fatal)"); }
 
-// TurnByTurnEntitySignal handler. r1 = uint32_t* entityType (deref). DEBUG BUILD:
-// LOGD only — wire hud_on_status(0) clear AFTER a real-drive test confirms the values.
+// TurnByTurnEntitySignal handler. r1 = uint32_t* entityType (deref).
 void cp_tbt_entity_cb(void *conn, void *p_entity, void *p_aux, void *userdata)
 {
     (void)conn; (void)p_aux; (void)userdata;
@@ -243,8 +241,7 @@ void cp_tbt_entity_cb(void *conn, void *p_entity, void *p_aux, void *userdata)
              e, e == 1 ? "CARPLAY" : e == 2 ? "NATIVE" : e == 0 ? "NONE" : "?");
         // entityType 1=CARPLAY (CarPlay owns turn-by-turn = nav active). Anything else — 0=NONE
         // (nav switched off) or 2=NATIVE (the OEM nav took the HUD) — means CarPlay is no longer
-        // doing TBT, so wipe our HUD. Verified live: turning nav off fires entity 1->0. The 6s
-        // staleness timer stays as a backstop for any unit where this subscribe didn't come up.
+        // doing TBT, so wipe our HUD. Verified live: turning nav off fires entity 1->0.
         if (e == 1) {
             pthread_mutex_lock(&g_mu);
             g_cp_tbt_active.store(true, std::memory_order_relaxed);
@@ -283,7 +280,7 @@ void *cp_resolve(const char *name)
 }
 
 // Subscribe to the OEM CarPlay TBT-status signals on the HMI bus. Idempotent; best-effort
-// (any failure just leaves the staleness timer as the fallback — never fatal).
+// (never fatal if the OEM client library is unavailable).
 void carplay_status_start(void)
 {
     if (g_cp_subscribed) return;
@@ -298,12 +295,12 @@ void carplay_status_start(void)
     if (!g_cp_client_lib) { LOGW("carplay_status: dlopen libjcicarplay_client.so failed: %s", dlerror()); return; }
     g_cp_tbt_enable      = (pfn_cp_enable)cp_resolve("CARPLAY_TurnByTurnEntitySignal_enable");
     g_cp_deactive_enable = (pfn_cp_enable)cp_resolve("CARPLAY_SessionDeactiveSignal_enable");
-    if (!g_cp_tbt_enable) { LOGW("carplay_status: TurnByTurnEntitySignal_enable unresolved — staleness only"); return; }
+    if (!g_cp_tbt_enable) { LOGW("carplay_status: TurnByTurnEntitySignal_enable unresolved"); return; }
 
     g_cp_hmi_conn = JCIDBUS_conn_create(reinterpret_cast<void *>(&cp_hmi_err), 0);
     if (!g_cp_hmi_conn) { LOGW("carplay_status: HMI conn_create failed"); return; }
     if (JCIDBUS_conn_connect(g_cp_hmi_conn, "com.jci.carplay.hudstatus", kJciHmiBus, nullptr) == 0) {
-        LOGW("carplay_status: HMI conn_connect failed — staleness only");
+        LOGW("carplay_status: HMI conn_connect failed");
         JCIDBUS_conn_free(g_cp_hmi_conn); g_cp_hmi_conn = nullptr; return;
     }
     JCIDBUS_worker_start(g_cp_hmi_conn);

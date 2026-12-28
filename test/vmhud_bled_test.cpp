@@ -1280,6 +1280,38 @@ void testUpcomingAlertPersistsWhileStationaryUntilCleared() {
   assert(vmhud::decodeCphFrame(h.cphNotifies.back().data(), h.cphNotifies.back().size(), dec));
   assert(dec.upcomingSpeedLimit == 0);
   assert(dec.activeSignCode == vmhud::kSignNone);
+
+  // After kNextClearDebounceMs (3s), engine MUST invoke clearNextSplim so
+  // stale VMHUD_IPC_FLAG_NEXT does not linger in VmhudIpcPacket.
+  const int clearsBefore = h.clearNextCount;
+  eng.tick(29500);
+  assert(h.clearNextCount == clearsBefore + 1);
+  assert(h.lastNextId == 0);
+  assert(h.lastNextLim == 0);
+
+  // Case 2: Upcoming speed limit 80 -> posted limit becomes 80 -> immediate clearNextSplim.
+  const uint8_t up80Payload[10] = {
+      vmhud::kH50AlertSpeedLimit, 0x00, 0x00, 0x96, 80,
+      0, 0, 0, 0, 0,
+  };
+  size_t up80Len = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdUpcomingAlert, up80Payload, sizeof(up80Payload), 103u,
+      upEnc, sizeof(upEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(upEnc, up80Len, 30000);
+  eng.tick(30000);
+  assert(h.lastNextLim == 80);
+  assert(h.lastNextId != 0);
+
+  const uint8_t sp80Payload[5] = {80, 0, 0, 0, 0};
+  size_t sp80Len = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, sp80Payload, sizeof(sp80Payload), 104u,
+      spEnc, sizeof(spEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc, sp80Len, 31000);
+  const int clearsBeforeZone = h.clearNextCount;
+  eng.tick(31000);
+  assert(h.clearNextCount == clearsBeforeZone + 1);
+  assert(h.lastNextId == 0);
+  assert(h.lastNextLim == 0);
   printf("  [PASS] testUpcomingAlertPersistsWhileStationaryUntilCleared\n");
 }
 

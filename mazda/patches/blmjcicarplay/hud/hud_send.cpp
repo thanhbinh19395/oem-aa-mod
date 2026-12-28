@@ -42,7 +42,6 @@
 #include "../oem/libjcivbsnaviclient.h"   // OEM transport (libjcidbus + VBS_NAVI_*)
 #include "../oem/libjcivbsbcmclient.h"    // CAN vehicle speed (CarSpeedResp, live 10 Hz)
 #include "../oem/libjcivbsvdtclient.h"    // CAN vehicle speed fallback (Veh_V_ActlEng)
-#include "common/config.h"                // runtime libpatch.conf (carplay_* keys)
 #include "common/oem_lane_glyph.h"        // OEM lane code -> cluster glyph (Table A/B)
 #include "common/thread_util.h"           // preload_thread_create (256 KiB bounded stack)
 #include "common/translit.h"              // hud_translit::fold() — shared Latin street-name fold
@@ -86,10 +85,6 @@ namespace {
 // (hud_translit::fold) for the full table + rationale. CarPlay passes '?' as
 // the unrenderable placeholder so a non-VN 3-/4-byte char keeps a visible slot
 // instead of rendering ECU font garbage; AA passes 0 (leaves it blank).
-//
-// Toggle: libpatch.conf carplay_vn_normalize (default true = fold to the HUD
-//         font). Set false to pass UTF-8 unchanged (a HUD with a full
-//         Vietnamese font, or a non-VN locale).
 
 // Well-known name we acquire on the service bus (libjcidbus registers it
 // via dbus_bus_request_name). A novel name avoids colliding with the real
@@ -240,7 +235,6 @@ std::atomic<bool>       g_active{false};        // sender pipeline live (setup d
 std::atomic<bool>       g_stop{false};          // stop requested
 std::atomic<bool>       g_splim_ipc_seen{false};// true once splim_seriald/vmhud_bled wakeup arrives -> throttle idle file polls to 2s
 std::atomic<bool>       g_have_guidance{false}; // [KEEPALIVE] route active -> re-assert HUD frame each tick
-std::atomic<long>       g_last_nav{0};          // [NAV-END] unix sec of last nav msg; sender clears HUD if stale
 std::atomic<bool>       g_clear_req{false};     // [NAV-END] in-app nav-off (TBT off, CarPlay still connected) -> blank maneuver, KEEP sign
 std::atomic<bool>       g_fullclear_req{false}; // [NAV-END] session gone / phone unplugged (cp_deactive_cb) -> FULL wipe incl sign
 
@@ -259,9 +253,10 @@ void *g_conn = nullptr;
 // few harmless frames on a no-HUD car until the reply lands.
 std::atomic<bool> g_hud_absent{false};
 
-// === Mazda CAN vehicle speed state (libjcivbsvdtclient) =======
+// === Mazda CAN vehicle speed state (BCM primary + VDT fallback) ===
 std::atomic<uint16_t> g_can_speed_kmh{0};
 std::atomic<int64_t>  g_can_speed_ms{0};
+std::atomic<int64_t>  g_bcm_speed_ms{0};
 std::atomic<bool>     g_splim_active{false};
 
 pthread_t g_sender_thread       = 0;
@@ -336,8 +331,6 @@ static bool is_ts_fresh(long ts, long max_age_sec)
 // or 0 if missing / stale / clock-skewed / implausible.
 static uint16_t read_splim()
 {
-    if (!libpatch_config::carplay_speed_limit()) return 0;
-
     char buf[64];
     if (read_tiny_file("/tmp/splim", buf, sizeof(buf)) <= 0) {
         return 0;
@@ -353,8 +346,6 @@ static uint16_t read_splim()
 // Rejects stale (>6s) or future-skewed (>2s) records.
 static bool read_over()
 {
-    if (!libpatch_config::carplay_speed_limit()) return false;
-
     char buf[32];
     if (read_tiny_file("/tmp/splim_over", buf, sizeof(buf)) <= 0) {
         return false;
@@ -372,8 +363,6 @@ static bool read_over()
 // Returns true iff a fresh, valid navigation frame is present.
 static bool read_vmnav(NaviSnapshot &out)
 {
-    if (!libpatch_config::carplay_vietmap_nav()) return false;
-
     char buf[384];
     if (read_tiny_file("/tmp/vmnav", buf, sizeof(buf)) <= 0) return false;
 
@@ -426,8 +415,6 @@ static bool read_vmnav(NaviSnapshot &out)
 // Returns true iff a fresh lane array with at least one non-zero lane is present.
 static bool read_vmlane(uint8_t out_lanes[8])
 {
-    if (!libpatch_config::carplay_vietmap_nav()) return false;
-
     char buf[96];
     if (read_tiny_file("/tmp/vmlane", buf, sizeof(buf)) <= 0) return false;
     if (buf[0] < '0' || buf[0] > '9') return false;
@@ -454,11 +441,6 @@ static bool read_vmlane(uint8_t out_lanes[8])
 // ("<id> <limit> <dist_m> <ts>") in RAM tmpfs (/tmp/vmnextsplim).
 static bool read_vmnextsplim(hud_next_splim::IncomingAlert &out)
 {
-    if (!libpatch_config::carplay_speed_limit() ||
-        !libpatch_config::carplay_next_speed_limit()) {
-        return false;
-    }
-
     char buf[64];
     if (read_tiny_file("/tmp/vmnextsplim", buf, sizeof(buf)) <= 0) return false;
     if (buf[0] < '0' || buf[0] > '9') return false;
@@ -545,16 +527,22 @@ inline void wake_sender()
 }
 
 // VBS_VDT_Veh_V_ActlEng CAN signal callback (0.01 km/h per LSB, 0xFFFF invalid).
+// Fallback only: ignored while live 10 Hz BCM CarSpeedResp is fresh (<= 3 s)
+// so calibration differences between VDT and BCM cannot jitter g_can_speed_kmh.
 extern "C" void hud_vdt_speed_cb(void *conn, uint16_t raw, void *user)
 {
     (void)conn; (void)user;
     if (raw == 0xFFFFu) return;
 
+    const int64_t now = mono_ms();
+    const int64_t bcm_ms = g_bcm_speed_ms.load(std::memory_order_acquire);
+    if (bcm_ms > 0 && (now - bcm_ms) <= 3000LL) return;
+
     uint16_t kmh = static_cast<uint16_t>((static_cast<uint32_t>(raw) + 50u) / 100u);
     if (kmh > 300u) kmh = 300u;
 
-    g_can_speed_ms.store(mono_ms(), std::memory_order_release);
     const uint16_t prev = g_can_speed_kmh.exchange(kmh, std::memory_order_acq_rel);
+    g_can_speed_ms.store(now, std::memory_order_release);
 
     static std::atomic<uint32_t> s_cb_count{0};
     const uint32_t n = s_cb_count.fetch_add(1, std::memory_order_relaxed);
@@ -580,8 +568,10 @@ extern "C" void hud_bcm_speed_cb(void *conn, uint32_t raw, void *user)
     uint16_t kmh = static_cast<uint16_t>((raw - 10000u + 50u) / 100u);
     if (kmh > 300u) kmh = 300u;
 
-    g_can_speed_ms.store(mono_ms(), std::memory_order_release);
+    const int64_t now = mono_ms();
     const uint16_t prev = g_can_speed_kmh.exchange(kmh, std::memory_order_acq_rel);
+    g_bcm_speed_ms.store(now, std::memory_order_release);
+    g_can_speed_ms.store(now, std::memory_order_release);
 
     static std::atomic<uint32_t> s_bcm_cb_count{0};
     const uint32_t n = s_bcm_cb_count.fetch_add(1, std::memory_order_relaxed);
@@ -598,13 +588,14 @@ extern "C" void hud_bcm_speed_cb(void *conn, uint32_t raw, void *user)
 }
 
 // Non-blocking 1-byte datagram to vmhud_bled (@vmhud_can) on CAN overspeed change.
-static void send_can_over_byte(char code)
+// Returns true iff the datagram was accepted by the peer socket.
+static bool send_can_over_byte(char code)
 {
 #ifdef __linux__
     static int s_can_fd = -1;
     if (s_can_fd < 0) {
         int fd = ::socket(AF_UNIX, SOCK_DGRAM, 0);
-        if (fd < 0) return;
+        if (fd < 0) return false;
         int fl = ::fcntl(fd, F_GETFL, 0);
         if (fl >= 0) (void)::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
         int fdfl = ::fcntl(fd, F_GETFD, 0);
@@ -625,10 +616,12 @@ static void send_can_over_byte(char code)
 #else
     const int flags = MSG_DONTWAIT;
 #endif
-    (void)::sendto(s_can_fd, &code, 1, flags,
-                   reinterpret_cast<const struct sockaddr *>(&addr), addr_len);
+    const ssize_t sent = ::sendto(s_can_fd, &code, 1, flags,
+                                  reinterpret_cast<const struct sockaddr *>(&addr), addr_len);
+    return sent == 1;
 #else
     (void)code;
+    return false;
 #endif
 }
 
@@ -712,9 +705,7 @@ bool send_one(const NaviSnapshot &cur,
 
     if (recompute_road_icon) {
         copy_cstr(cache.folded_road, sizeof(cache.folded_road), cur.road_name);
-        if (libpatch_config::carplay_vn_normalize()) {
-            hud_translit::fold(cache.folded_road, '?');
-        }
+        hud_translit::fold(cache.folded_road, '?');
         if (cache.folded_road[0] == '\0') {
             cache.folded_road[0] = ' ';
             cache.folded_road[1] = '\0';
@@ -836,6 +827,10 @@ bool send_one(const NaviSnapshot &cur,
         }
         if (lrc != 0) {
             LOGE("hud_send: SetRecommLaneReq failed rc=%d", lrc);
+            if (lanes_changed && !cache.has_lanes) {
+                g_last_logged_hud.valid = false;
+                return false;
+            }
         }
     }
 
@@ -1116,11 +1111,10 @@ void *sender_main(void *)
     int  wake_fd = open_wake_socket();
     bool poll_pipe = (g_wake_pipe[0] >= 0);
 
-    // [VIETMAP-BLE] When carplay_speed_limit OR carplay_vietmap_nav is enabled,
-    // auto-launch splim_seriald (ESP32 CDC "SPLIM" → /tmp/splim, "NAV" → /tmp/vmnav)
-    // unless on-CMU BLE (vmhud_bled) is enabled. Clear LD_PRELOAD/LD_LIBRARY_PATH so
-    // the child daemon never maps libpatch-blmjcicarplay.so.
-    if (libpatch_config::carplay_speed_limit() || libpatch_config::carplay_vietmap_nav()) {
+    // [VIETMAP-BLE] Auto-launch splim_seriald (ESP32 CDC "SPLIM" → /tmp/splim,
+    // "NAV" → /tmp/vmnav) unless on-CMU BLE (vmhud_bled) is enabled. Clear
+    // LD_PRELOAD/LD_LIBRARY_PATH so the child daemon never maps libpatch-blmjcicarplay.so.
+    {
         const bool on_cmu_ble =
             (::access("/data_persist/vmhud-ble/enable-auto", F_OK) == 0) ||
             (::access("/tmp/vmhud-ble/waa-coexist.ready", F_OK) == 0);
@@ -1156,6 +1150,8 @@ void *sender_main(void *)
     uint8_t        cached_over_tol = 0;
     bool           can_over_active = false;
     bool           can_over = false;
+    int64_t        can_over_clear_since_ms = 0;
+    constexpr int64_t kCanOverClearHoldMs = 1500LL;
     char           last_sent_can_byte = 0;
     bool           cached_has_inc = false;
     hud_next_splim::IncomingAlert cached_inc_alert = {};
@@ -1193,6 +1189,10 @@ void *sender_main(void *)
         if (ipc_inbox.has_pkt) {
             ipc_inbox.has_pkt = false;
             ipc_inbox.legacy_wake = false;
+            if (!ipc_binary_active) {
+                // Re-sync current CAN overspeed state if vmhud_bled just came up or restarted.
+                last_sent_can_byte = 0;
+            }
             ipc_binary_active = true;
             last_ipc_pkt_ms = ipc_inbox.last_pkt_ms;
             apply_ipc_packet(ipc_inbox.pkt, cached_splim, cached_over, cached_over_tol,
@@ -1250,23 +1250,44 @@ void *sender_main(void *)
         const int64_t can_ms = g_can_speed_ms.load(std::memory_order_acquire);
         const bool can_fresh = (can_ms > 0) && ((now_ms - can_ms) <= 3000LL);
         bool over = cached_over;
-        if (can_fresh && libpatch_config::carplay_speed_limit() && splim_ok) {
+        if (can_fresh && splim_ok) {
             const uint16_t can_kmh = g_can_speed_kmh.load(std::memory_order_acquire);
-            can_over = can_over
-                ? (can_kmh > splim)
-                : (can_kmh > static_cast<uint16_t>(splim + cached_over_tol));
+            if (!can_over) {
+                can_over_clear_since_ms = 0;
+                can_over = (can_kmh > static_cast<uint16_t>(splim + cached_over_tol));
+            } else if (cached_over_tol > 0u) {
+                can_over_clear_since_ms = 0;
+                can_over = (can_kmh > splim);
+            } else if (can_kmh > splim) {
+                can_over_clear_since_ms = 0;
+            } else if (can_kmh < splim) {
+                can_over_clear_since_ms = 0;
+                can_over = false;
+            } else {
+                // can_kmh == splim with over_tol == 0: hold briefly before clearing so
+                // 10 Hz BCM rounding at splim+0.50 km/h never flaps HUD / BLE alerts.
+                if (can_over_clear_since_ms == 0) {
+                    can_over_clear_since_ms = now_ms;
+                } else if ((now_ms - can_over_clear_since_ms) >= kCanOverClearHoldMs) {
+                    can_over_clear_since_ms = 0;
+                    can_over = false;
+                }
+            }
             can_over_active = true;
             over = can_over;
             const char b = can_over ? 'O' : 'o';
-            if (b != last_sent_can_byte) {
-                send_can_over_byte(b);
+            if (b != last_sent_can_byte && send_can_over_byte(b)) {
                 last_sent_can_byte = b;
             }
         } else {
             can_over = false;
+            can_over_clear_since_ms = 0;
             if (can_over_active || last_sent_can_byte == 'O' || last_sent_can_byte == 'o') {
-                send_can_over_byte('C');
-                last_sent_can_byte = 'C';
+                if (send_can_over_byte('C')) {
+                    last_sent_can_byte = 'C';
+                } else {
+                    last_sent_can_byte = 0;
+                }
                 can_over_active = false;
             }
             over = cached_over;
@@ -1290,9 +1311,13 @@ void *sender_main(void *)
             cached_splim = 0;
             cached_over = false;
             can_over = false;
+            can_over_clear_since_ms = 0;
             if (can_over_active || last_sent_can_byte == 'O' || last_sent_can_byte == 'o') {
-                send_can_over_byte('C');
-                last_sent_can_byte = 'C';
+                if (send_can_over_byte('C')) {
+                    last_sent_can_byte = 'C';
+                } else {
+                    last_sent_can_byte = 0;
+                }
                 can_over_active = false;
             }
             g_splim_active.store(false, std::memory_order_relaxed);
@@ -1432,8 +1457,14 @@ void *sender_main(void *)
                 } else {
                     road_rebump_due_ms = 0;
                     LOGD("hud: CarPlay TBT off (still connected) -> maneuver off, keep sign");
-                    if (libpatch_config::carplay_speed_limit() && splim > 0) {
+                    if (splim > 0 || cached_has_vmlane) {
                         NaviSnapshot idle_snap = kBlankSnap;
+                        if (cached_has_vmlane) {
+                            std::memcpy(idle_snap.lanes, cached_vmlane, sizeof(idle_snap.lanes));
+                            idle_snap.direct_icon   = MazdaIcon::HUD_STRAIGHT;
+                            idle_snap.distance_dec  = 0;
+                            idle_snap.distance_unit = 1;  // METERS
+                        }
                         if (over) {
                             apply_overspeed_snap(idle_snap);
                         }
@@ -1486,31 +1517,13 @@ void *sender_main(void *)
                 const bool rebump_now =
                     (road_rebump_due_ms != 0 && now_ms >= road_rebump_due_ms && (cp_guiding || using_vmnav));
 
-                if (pending_restore && !cp_guiding && !using_vmnav) {
+                if ((pending_restore && !cp_guiding && !using_vmnav) || vmnav_ended) {
                     road_rebump_due_ms = 0;
-                    if ((libpatch_config::carplay_speed_limit() && splim > 0) || cached_has_vmlane) {
-                        if (send_one(curSnap, prev, sync_bit, painted,
-                                     /*splim_changed=*/true, /*force=*/true, render_cache)) {
-                            prev            = curSnap;
-                            prev_splim      = splim;
-                            prev_over       = over;
-                            prev_vmnav      = false;
-                            last_processed  = s2;
-                            pending_restore = false;
-                        }
-                    } else if (send_clear(sync_bit, render_cache)) {
-                        prev            = {};
-                        prev_splim      = 0;
-                        prev_over       = false;
-                        prev_vmnav      = false;
-                        last_processed  = s2;
-                        pending_restore = false;
+                    if (vmnav_ended) {
+                        LOGD("hud: VietMap BLE nav ended -> maneuver off (splim=%u)",
+                             static_cast<unsigned>(splim));
                     }
-                } else if (vmnav_ended) {
-                    road_rebump_due_ms = 0;
-                    LOGD("hud: VietMap BLE nav ended -> maneuver off (splim=%u)",
-                         static_cast<unsigned>(splim));
-                    if ((libpatch_config::carplay_speed_limit() && splim > 0) || cached_has_vmlane) {
+                    if (splim > 0 || cached_has_vmlane) {
                         if (send_one(curSnap, prev, sync_bit, painted,
                                      /*splim_changed=*/true, /*force=*/true, render_cache)) {
                             prev            = curSnap;
@@ -1803,7 +1816,6 @@ void hud_on_next_turn(const char *road_name,
     // Publish g_have_guidance BEFORE seqlock_end() wakes the sender so the
     // sender never sees the new snapshot while g_have_guidance is still false.
     g_have_guidance.store(true, std::memory_order_release);
-    g_last_nav.store((long)std::time(nullptr), std::memory_order_relaxed);
     seqlock_end();
 }
 
@@ -1816,6 +1828,5 @@ void hud_on_distance(int32_t  /*distance_meters*/,
     g_snapshot.distance_dec  = display_distance / 100;   // raw*1000 (proto) -> raw*10 (HUD)
     g_snapshot.distance_unit = map_distance_unit(display_distance_unit);
     g_snapshot.time_until    = time_until_seconds;
-    g_last_nav.store((long)std::time(nullptr), std::memory_order_relaxed);  // [NAV-END]
     seqlock_end();
 }

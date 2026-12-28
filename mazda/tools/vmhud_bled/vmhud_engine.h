@@ -349,14 +349,22 @@ class VmhudEngine {
         }
       }
     } else if (latchedNextLimit_ != 0) {
+      bool clearLatched = false;
       if (lim == latchedNextLimit_) {
-        latchedNextLimit_ = 0;
-        nextAbsentSinceMs_ = 0;
+        clearLatched = true;
       } else if (nextAbsentSinceMs_ == 0) {
         nextAbsentSinceMs_ = nowMs;
       } else if (elapsedSince(nowMs, nextAbsentSinceMs_) >= kNextClearDebounceMs) {
+        clearLatched = true;
+      }
+      if (clearLatched) {
         latchedNextLimit_ = 0;
         nextAbsentSinceMs_ = 0;
+        if (lastNextEmitted_) {
+          lastNextEmitted_ = false;
+          if (cb_.clearNextSplim) cb_.clearNextSplim(cb_.ctx);
+          if (cb_.wakeHud) cb_.wakeHud(cb_.ctx, 'W');
+        }
       }
     }
 

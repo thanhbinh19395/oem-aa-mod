@@ -8,11 +8,8 @@
 // OEM library we patch. So the config simply travels next to the
 // deployed .so, with no path hardcoded anywhere.
 //
-// One schema, split across TWO deployed files (both live in the same
-// on-device folder as the .so libraries):
-//   * libpatch.conf         — the Android Auto family: blmjciaapa, svcjcinavi,
-//                             aap_service, plus svcjcimmui (Audio Off fallback).
-//   * libpatch-carplay.conf — blmjcicarplay (the CarPlay -> HUD bridge).
+//   * libpatch.conf — the Android Auto family (blmjciaapa, svcjcinavi,
+//                     aap_service) plus svcjcimmui (Audio Off fallback).
 // Each library passes the filename it wants to load() (the AA family uses the
 // default). AA and CarPlay run in DIFFERENT processes, so each reads only its
 // own file into its own copy of the settings. This struct still defines the
@@ -46,12 +43,6 @@
 //                                     expires) would fall back to FM/AM/SiriusXM, select
 //                                     stock Audio Off (NONE) instead; read by svcjcimmui
 //                                     (default false)
-//   carplay_vn_normalize = true|false fold Vietnamese 3-byte UTF-8 street-name letters to the
-//                                     2-byte/ASCII forms the HUD font can render; read by
-//                                     blmjcicarplay (default true)
-//   carplay_speed_limit  = true|false read + display the posted speed limit on the HUD (VietMap
-//                                     ESP32 USB CDC via splim_seriald); read by blmjcicarplay
-//                                     (default true)
 //
 // Booleans are lenient (true/1/yes/on, false/0/no/off). hud_transport
 // also accepts "svcjcinavi" as an alias for "svcnavi".
@@ -94,8 +85,7 @@
 
 namespace libpatch_config {
 
-constexpr const char *kConfigFile        = "libpatch.conf";          // Android Auto family
-constexpr const char *kCarplayConfigFile = "libpatch-carplay.conf";  // blmjcicarplay
+constexpr const char *kConfigFile = "libpatch.conf";
 
 // HUD output transport. Both backends are compiled into blmjciaapa; the
 // active one is chosen from `hud_transport`. svcnavi routes through the
@@ -244,10 +234,6 @@ struct Settings {
     bool         mute_pauses_phone     = true;
     bool         block_headunit_media_play = false;
     bool         fallback_audio_off = false;    // svcjcimmui: Audio Off instead of FM on disconnect
-    bool         carplay_vn_normalize = true;   // blmjcicarplay: fold VN 3-byte street names for the HUD font
-    bool         carplay_speed_limit  = true;   // blmjcicarplay: read + show posted speed limit (auto-launches splim_seriald)
-    bool         carplay_vietmap_nav  = true;   // blmjcicarplay: read + show VietMap BLE turn-by-turn nav (/tmp/vmnav via splim_seriald)
-    bool         carplay_next_speed_limit = true; // blmjcicarplay: 10s "Tốc độ tiếp theo" alert from /tmp/vmnextsplim
     bool         loaded               = false;
 };
 
@@ -299,14 +285,6 @@ inline void apply_kv(const char *key, const char *val, void *ud)
             parse_bool(val, s.block_headunit_media_play);
     } else if (strcasecmp(key, "fallback_audio_off") == 0) {
         s.fallback_audio_off = parse_bool(val, s.fallback_audio_off);
-    } else if (strcasecmp(key, "carplay_vn_normalize") == 0) {
-        s.carplay_vn_normalize = parse_bool(val, s.carplay_vn_normalize);
-    } else if (strcasecmp(key, "carplay_speed_limit") == 0) {
-        s.carplay_speed_limit = parse_bool(val, s.carplay_speed_limit);
-    } else if (strcasecmp(key, "carplay_vietmap_nav") == 0) {
-        s.carplay_vietmap_nav = parse_bool(val, s.carplay_vietmap_nav);
-    } else if (strcasecmp(key, "carplay_next_speed_limit") == 0) {
-        s.carplay_next_speed_limit = parse_bool(val, s.carplay_next_speed_limit);
     } else {
         // Common schema: a key this library doesn't act on is not an
         // error, just informational.
@@ -320,8 +298,7 @@ inline void log_effective(const char *prefix)
     LOGD("config: %s touch=%s hud=%s hud_transport=%s force_street_name=%s "
          "hud_fold_latin=%s use_protocol_v1_6=%s aa_audio_low_latency=%s "
          "mute_pauses_phone=%s block_headunit_media_play=%s "
-         "fallback_audio_off=%s "
-         "carplay_vn_normalize=%s carplay_speed_limit=%s carplay_vietmap_nav=%s carplay_next_speed_limit=%s",
+         "fallback_audio_off=%s",
          prefix,
          s.touch ? "true" : "false",
          s.hud   ? "true" : "false",
@@ -332,20 +309,15 @@ inline void log_effective(const char *prefix)
          s.aa_audio_low_latency ? "true" : "false",
          s.mute_pauses_phone ? "true" : "false",
          s.block_headunit_media_play ? "true" : "false",
-         s.fallback_audio_off ? "true" : "false",
-         s.carplay_vn_normalize ? "true" : "false",
-         s.carplay_speed_limit ? "true" : "false",
-         s.carplay_vietmap_nav ? "true" : "false",
-         s.carplay_next_speed_limit ? "true" : "false");
+         s.fallback_audio_off ? "true" : "false");
 }
 
 // === Public API ===============================================
 
 // Load the config file `filename` from the directory of the library that owns
-// `sym_in_self` (pass the address of any function in your own .so). The AA
-// family uses the default (libpatch.conf); blmjcicarplay passes
-// kCarplayConfigFile. Idempotent: only the first call reads the file. Missing
-// file or keys fall back to the defaults above.
+// `sym_in_self` (pass the address of any function in your own .so).
+// Idempotent: only the first call reads the file. Missing file or keys fall
+// back to the defaults above.
 inline void load(const void *sym_in_self, const char *filename = kConfigFile)
 {
     Settings &s = settings();
@@ -383,10 +355,6 @@ inline bool         aa_audio_low_latency() { return settings().aa_audio_low_late
 inline bool         mute_pauses_phone() { return settings().mute_pauses_phone; }
 inline bool         block_headunit_media_play() { return settings().block_headunit_media_play; }
 inline bool         fallback_audio_off() { return settings().fallback_audio_off; }
-inline bool         carplay_vn_normalize() { return settings().carplay_vn_normalize; }
-inline bool         carplay_speed_limit()  { return settings().carplay_speed_limit; }
-inline bool         carplay_vietmap_nav()  { return settings().carplay_vietmap_nav; }
-inline bool         carplay_next_speed_limit() { return settings().carplay_next_speed_limit; }
 
 } // namespace libpatch_config
 
