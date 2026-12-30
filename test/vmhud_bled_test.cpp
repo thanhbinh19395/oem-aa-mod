@@ -177,6 +177,7 @@ void hClearLane(void *ctx) {
 }
 void hWakeHud(void *ctx, char code) { static_cast<MockHarness *>(ctx)->wakeCodes.push_back(code); }
 void hSetDebug(void *ctx, int en) { static_cast<MockHarness *>(ctx)->debugSet = en; }
+void hSetOverTol(void *ctx, uint8_t tol) { static_cast<MockHarness *>(ctx)->lastOverTol = static_cast<int>(tol); }
 void hDisc(void *ctx) { static_cast<MockHarness *>(ctx)->disconnectCount++; }
 void hStartWake(void *ctx, uint32_t) { static_cast<MockHarness *>(ctx)->wakeBeaconStarts++; }
 void hStopWake(void *ctx) { static_cast<MockHarness *>(ctx)->wakeBeaconStops++; }
@@ -207,6 +208,7 @@ void wireHarness(MockHarness &h, vmhud_ble::VmhudEngine &eng) {
   ecb.clearLane = hClearLane;
   ecb.wakeHud = hWakeHud;
   ecb.setDebugMode = hSetDebug;
+  ecb.setOverTol = hSetOverTol;
   ecb.disconnectAcl = hDisc;
   ecb.startWakeBeacon = hStartWake;
   ecb.stopWakeBeacon = hStopWake;
@@ -1406,6 +1408,26 @@ void testLiveActivityToggle() {
 
   eng.setLiveActivityEnabled(false);
   assert(h.wakeBeaconStops >= 1);
+
+  // While disabled, FFFA op=0x06 (over_tol auto-sync from CarPlay Helper) must be ignored.
+  eng.setOverTol(5);
+  const uint8_t tol0[2] = {0x06u, 0u};
+  eng.onCphCtrlWrite(tol0, sizeof(tol0), 4600);
+  assert(h.lastOverTol == -1);
+  eng.setLiveActivityEnabled(true);
+  const uint8_t tol3[2] = {0x06u, 3u};
+  eng.onCphCtrlWrite(tol3, sizeof(tol3), 4700);
+  assert(h.lastOverTol == 3);
+
+  // After BLE disconnect + reconnect, stale lastCphNotified_ must NOT cause a spurious teardown.
+  eng.onCphSubChange(1, 4750);
+  assert((h.cphNotifies.back()[2] & vmhud::kCphFlagVietMapConn) != 0);
+  eng.onBleDisconnect(4800);
+  eng.onBleConnect(4900);
+  eng.onCphSubChange(1, 4950);
+  const size_t notifiesBeforeNewSessionDisable = h.cphNotifies.size();
+  eng.setLiveActivityEnabled(false);
+  assert(h.cphNotifies.size() == notifiesBeforeNewSessionDisable);
   printf("  [PASS] testLiveActivityToggle\n");
 }
 
@@ -1943,6 +1965,18 @@ void testOsdWsServerEdgeCases() {
     assert(wsPopServerFrame(frx, op, payload));
     assert(op == 0x8u);
     close(ffd);
+  }
+
+  // 6. Stalled handshake client is reaped after kHandshakeIdleMs (2 s)
+  {
+    int sfd = tcpConnectLoopback(srv.boundPort());
+    std::string dummy;
+    pumpTwoPhase(sfd, dummy, 2, 2000);
+    struct pollfd pfds[8];
+    assert(srv.fillPollFds(pfds, 8) == 2u);  // listenFd + stalled client
+    srv.processPollIo(pfds, 2u, 2000ull + vmhud_ble::OsdWsServer::kHandshakeIdleMs + 10ull);
+    assert(srv.fillPollFds(pfds, 8) == 1u);  // only listenFd remains
+    close(sfd);
   }
 
   srv.stop();

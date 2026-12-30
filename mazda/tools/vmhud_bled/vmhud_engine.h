@@ -188,6 +188,7 @@ class VmhudEngine {
     rxH50_.reset();
     resetH50LogState();
     logTxAbort();
+    lastCphNotified_ = vmhud::CphTelemetryState{};
   }
 
   void onBleDisconnect(uint64_t nowMs) {
@@ -200,6 +201,7 @@ class VmhudEngine {
     wakeBeaconRequested_ = false;
     logTxAbort();
     resetVietMapSessionState(nowMs);
+    lastCphNotified_ = vmhud::CphTelemetryState{};
     refreshCphCharacteristic(nowMs);
   }
 
@@ -269,6 +271,7 @@ class VmhudEngine {
         sendNextLogChunk(nowMs);
       }
     } else if (op == 0x06u && len >= 2u) {
+      if (!liveActivityEnabled_) return;
       const uint8_t tol = (data[1] <= 20u) ? data[1] : 20u;
       overTol_ = tol;
       if (cb_.setOverTol) cb_.setOverTol(cb_.ctx, tol);

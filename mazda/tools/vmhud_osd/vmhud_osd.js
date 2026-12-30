@@ -524,7 +524,7 @@
         if (previewMode) {
             active = true;
             st = PREVIEW_STATE;
-        } else if (effMode > 0 && !isCam && ready && liveState.c) {
+        } else if (!panelOpen && effMode > 0 && !isCam && ready && liveState.c) {
             var hasLim = liveState.lim >= 5 && liveState.lim <= 200;
             if (effMode === 1) {
                 active = hasLim;

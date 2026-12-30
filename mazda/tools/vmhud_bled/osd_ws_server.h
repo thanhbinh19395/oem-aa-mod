@@ -469,7 +469,7 @@ class OsdWsServer {
       if (matched && (revents & POLLIN)) {
         handleClientRead(i, nowMs);
       }
-      if (clients_[i].fd >= 0 && !clients_[i].wsOpen && !clients_[i].closeAfterTx &&
+      if (clients_[i].fd >= 0 && (!clients_[i].wsOpen || clients_[i].closeAfterTx) &&
           elapsed(nowMs, clients_[i].lastActiveMs) >= kHandshakeIdleMs) {
         closeClient(i);
         continue;
