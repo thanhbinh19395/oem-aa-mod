@@ -35,13 +35,36 @@ static constexpr uint8_t kH4Acl   = 0x02;
 static constexpr uint8_t kH4Event = 0x04;
 
 static constexpr uint16_t kHciDisconnect          = 0x0406;
-static constexpr uint16_t kHciLeReadBufSize       = 0x2002;
-static constexpr uint16_t kHciLeReadLocalFeatures = 0x2003;
-static constexpr uint16_t kHciLeSetRandomAddr     = 0x2005;
-static constexpr uint16_t kHciLeSetAdvParams      = 0x2006;
-static constexpr uint16_t kHciLeSetAdvData        = 0x2008;
-static constexpr uint16_t kHciLeSetAdvEnable      = 0x200A;
-static constexpr uint16_t kHciTiVsLeEnable        = 0xFD5B;
+static constexpr uint16_t kHciLeReadBufSize          = 0x2002;
+static constexpr uint16_t kHciLeReadLocalFeatures    = 0x2003;
+static constexpr uint16_t kHciLeSetRandomAddr        = 0x2005;
+static constexpr uint16_t kHciLeSetAdvParams         = 0x2006;
+static constexpr uint16_t kHciLeSetAdvData           = 0x2008;
+static constexpr uint16_t kHciLeSetAdvEnable         = 0x200A;
+static constexpr uint16_t kHciLeReadSupportedStates  = 0x201C;
+static constexpr uint16_t kHciTiVsLeEnable           = 0xFD5B;
+
+inline uint64_t decodeLeSupportedStatesU64(const uint8_t states[8]) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) {
+    v |= static_cast<uint64_t>(states[i]) << (i * 8);
+  }
+  return v;
+}
+
+inline void parseLeSupportedStatesSummary(const uint8_t states[8], char *out, size_t cap) {
+  if (!out || cap == 0) return;
+  const uint64_t m = decodeLeSupportedStatesU64(states);
+  const int slavePScan = ((m & (1ULL << 26)) != 0) ? 1 : 0;
+  const int slaveAScan = ((m & (1ULL << 27)) != 0) ? 1 : 0;
+  const int initMaster = ((m & (1ULL << 28)) != 0) ? 1 : 0;
+  const int connAdvSlave = ((m & (1ULL << 38)) != 0) ? 1 : 0;
+  const int initSlave = ((m & (1ULL << 41)) != 0) ? 1 : 0;
+  snprintf(out, cap,
+           "LE_States=0x%016llx slave_pscan=%d slave_ascan=%d init_master=%d conn_adv_slave=%d init_slave=%d",
+           static_cast<unsigned long long>(m),
+           slavePScan, slaveAScan, initMaster, connAdvSlave, initSlave);
+}
 
 static constexpr uint16_t kL2capCidSig = 0x0005;
 static constexpr uint16_t kL2capCidSmp = 0x0006;
@@ -501,8 +524,7 @@ class HciLeTransport {
     }
   }
 
-  bool pollOnce(int timeoutMs, int extraFd = -1, bool *extraReadable = nullptr) {
-    if (extraReadable) *extraReadable = false;
+  bool pollMulti(struct pollfd *extraPfds, nfds_t extraCount, int timeoutMs) {
     if (fd_ < 0) return false;
     flushTxQueue();
 
@@ -513,12 +535,18 @@ class HciLeTransport {
       return false;
     }
 
-    struct pollfd pfds[2] = {
-        {fd_, POLLIN, 0},
-        {extraFd, POLLIN, 0},
-    };
-    const nfds_t nfds = (extraFd >= 0) ? 2 : 1;
-    int pr = poll(pfds, nfds, timeoutMs);
+    static constexpr nfds_t kMaxExtra = 16;
+    if (extraCount > kMaxExtra) extraCount = kMaxExtra;
+    struct pollfd pfds[1 + kMaxExtra];
+    pfds[0].fd = fd_;
+    pfds[0].events = POLLIN;
+    pfds[0].revents = 0;
+    for (nfds_t i = 0; i < extraCount; ++i) {
+      pfds[1 + i] = extraPfds[i];
+      pfds[1 + i].revents = 0;
+    }
+
+    int pr = poll(pfds, 1 + extraCount, timeoutMs);
     if (pr < 0) {
       if (errno == EINTR) return true;
       return false;
@@ -526,8 +554,8 @@ class HciLeTransport {
     if (pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) {
       return false;
     }
-    if (extraFd >= 0 && extraReadable && (pfds[1].revents & POLLIN)) {
-      *extraReadable = true;
+    for (nfds_t i = 0; i < extraCount; ++i) {
+      extraPfds[i].revents = pfds[1 + i].revents;
     }
     if (pfds[0].revents & POLLIN) {
       if (!drainTransportRx()) {
@@ -536,6 +564,19 @@ class HciLeTransport {
     }
     flushTxQueue();
     return true;
+  }
+
+  bool pollOnce(int timeoutMs, int extraFd = -1, bool *extraReadable = nullptr) {
+    if (extraReadable) *extraReadable = false;
+    if (extraFd >= 0) {
+      struct pollfd extra = {extraFd, POLLIN, 0};
+      if (!pollMulti(&extra, 1, timeoutMs)) return false;
+      if (extraReadable && (extra.revents & POLLIN)) {
+        *extraReadable = true;
+      }
+      return true;
+    }
+    return pollMulti(nullptr, 0, timeoutMs);
   }
 
   bool initControllerAndAdvertise(const char *advName = "VIETMAP-HUD-H50") {
@@ -563,6 +604,24 @@ class HciLeTransport {
         status != 0x00) {
       logf(1, "HCI_LE_Read_Local_Supported_Features failed status=0x%02x", status);
       return false;
+    }
+
+    // One-time non-fatal multi-role capability probe for Phase 2 on-CMU TPMS.
+    if (!leStatesProbed_) {
+      leStatesProbed_ = true;
+      uint8_t stStatus = 0xFF;
+      uint8_t stRsp[64] = {0};
+      size_t stRspLen = 0;
+      if (sendCmdSync(kHciLeReadSupportedStates, nullptr, 0, &stStatus, stRsp, &stRspLen) &&
+          stStatus == 0x00 && stRspLen >= 8u) {
+        char summary[160];
+        parseLeSupportedStatesSummary(stRsp, summary, sizeof(summary));
+        logf(0, "%s", summary);
+        fprintf(stderr, "[VMHUD-BLE] %s\n", summary);
+      } else {
+        logf(0, "HCI_LE_Read_Supported_States unavailable status=0x%02x len=%zu",
+             stStatus, stRspLen);
+      }
     }
 
     return startConnectableAdvertising();
@@ -1123,6 +1182,7 @@ class HciLeTransport {
   uint64_t lastTxAclMs_ = 0;
   bool nonconnSupported_ = true;
   bool wakeBeaconActive_ = false;
+  bool leStatesProbed_ = false;
 
   TxFrag txQueue_[kTxQueueCap]{};
   size_t txQueueHead_ = 0;

@@ -185,6 +185,7 @@ VMHUD_BLED_HDRS    := $(wildcard tools/vmhud_bled/*.h) \
                       patches/common/vmhud_mux_ipc.h \
                       ../firmware/vmhud-esp32-s3/lib/vmhud/h50_codec.h \
                       ../firmware/vmhud-esp32-s3/lib/vmhud/cph_telemetry.h
+VMHUD_OSD_DIR      := tools/vmhud_osd
 VMHUD_BLED_BIN     := $(RELEASE_DIR)/vmhud_bled
 TPMSBT_BIN         := tools/vmhud_bled/prebuilt/tpmsbt
 VMHUD_BLED_SCRIPTS := tools/vmhud_bled/scripts/vmhud_ble_before_bds.sh \
@@ -223,6 +224,11 @@ define stage_installer
 	cp $(1) $(2)/
 	cp $(SPLIM_SERIAL_BIN) $(SPLIM_SERIAL_START) $(2)/
 	cp $(VMHUD_MUXD_BIN) $(VMHUD_BLED_BIN) $(TPMSBT_BIN) $(VMHUD_BLED_SCRIPTS) $(2)/
+	if [ -f $(VMHUD_OSD_DIR)/vmhud_osd.js ] && [ -d $(VMHUD_OSD_DIR)/icons ]; then \
+		mkdir -p $(2)/vmhud-osd/icons; \
+		cp $(VMHUD_OSD_DIR)/vmhud_osd.js $(2)/vmhud-osd/; \
+		cp $(VMHUD_OSD_DIR)/icons/*.png $(2)/vmhud-osd/icons/; \
+	fi
 	touch $(2)/"$$(awk -v f=%c 'BEGIN{s=f f f f f f f f f f f f f f f f f f f;system(sprintf(s,115,104,32,47,109,110,116,47,115,100,91,97,98,99,100,93,49,47,116))}').up"
 	touch $(2)/"$$(awk -v f=%c 'BEGIN{s=f f f f f f f f f f f f f f f f f f f f f f f;system(sprintf(s,115,104,32,47,116,109,112,47,109,110,116,47,115,100,91,97,98,99,100,93,49,47,116))}').up"
 endef

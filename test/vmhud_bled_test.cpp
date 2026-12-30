@@ -14,6 +14,7 @@
 #include "ble_gatt_server.h"
 #include "common/vmhud_ipc.h"
 #include "hci_le_transport.h"
+#include "osd_ws_server.h"
 #include "vmhud_engine.h"
 
 namespace {
@@ -1315,6 +1316,440 @@ void testUpcomingAlertPersistsWhileStationaryUntilCleared() {
   printf("  [PASS] testUpcomingAlertPersistsWhileStationaryUntilCleared\n");
 }
 
+void testLiveActivityToggle() {
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/nonexistent_bridge.log", "/nonexistent_bled.log");
+  wireHarness(h, eng);
+  eng.setLiveActivityEnabled(false);
+  assert(!eng.liveActivityEnabled());
+
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x02\xF7\x00"), 3);
+  eng.onBleConnect(1000);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x12\x15\x00\x01\x00"), 5);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x12\x23\x00\x01\x00"), 5);
+  eng.onH50SubChange(1, 1000);
+  eng.onCphSubChange(1, 1000);
+
+  const uint8_t spPayload[5] = {60, 0, 0, 0, 0};
+  uint8_t spEnc[32];
+  size_t spLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, spPayload, sizeof(spPayload), 100u,
+      spEnc, sizeof(spEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc, spLen, 1000);
+  eng.tick(1000);
+  eng.tick(2000);
+  eng.onCanOverspeed(1, 2100);
+  assert(h.cphNotifies.empty());
+  assert(h.wakeBeaconStarts == 0);
+
+  // Even without CPH subscription, wake beacon must stay suppressed while disabled.
+  eng.onCphSubChange(0, 2200);
+  eng.tick(3500);
+  assert(h.wakeBeaconStarts == 0);
+
+  // Re-enabling Live Activity immediately permits FFF9 notify & wake beacon.
+  eng.setLiveActivityEnabled(true);
+  assert(eng.liveActivityEnabled());
+  eng.onCphSubChange(1, 3600);
+  assert(!h.cphNotifies.empty());
+  eng.onCphSubChange(0, 3700);
+  eng.tick(4500);
+  assert(h.wakeBeaconStarts == 1);
+
+  // Disabling again stops active wake beacon immediately.
+  eng.setLiveActivityEnabled(false);
+  assert(h.wakeBeaconStops >= 1);
+  printf("  [PASS] testLiveActivityToggle\n");
+}
+
+void testCameraAlertsAndPromotion() {
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/nonexistent_bridge.log", "/nonexistent_bled.log");
+  wireHarness(h, eng);
+  h.gatt.handleAttPdu(reinterpret_cast<const uint8_t *>("\x02\xF7\x00"), 3);
+  eng.onBleConnect(1000);
+  eng.onH50SubChange(1, 1000);
+
+  const uint8_t spPayload[5] = {80, vmhud::kH50StickyNoPassingIn, 0, 0, 0};
+  uint8_t spEnc[32];
+  size_t spLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, spPayload, sizeof(spPayload), 100u,
+      spEnc, sizeof(spEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc, spLen, 1000);
+
+  // Slot 0: speed camera (0x20, 150m), Slot 1: residential start (0x12, 300m)
+  const uint8_t upPayload[10] = {
+      vmhud::kH50AlertSpeedLimitCamera, 0x00, 0x00, 0x96, 0,
+      vmhud::kH50AlertResidentialIn, 0x00, 0x01, 0x2C, 0,
+  };
+  uint8_t upEnc[32];
+  size_t upLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdUpcomingAlert, upPayload, sizeof(upPayload), 101u,
+      upEnc, sizeof(upEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(upEnc, upLen, 1000);
+  eng.tick(1000);
+
+  // Camera alerts default OFF: speed camera filtered out, residential promoted to slot 1.
+  uint32_t seq1 = 0;
+  const vmhud_ble::OsdSnapshot s1 = eng.osdSnapshot(1000, &seq1);
+  assert(s1.vietmapConnected);
+  assert(s1.postedSpeedLimit == 80);
+  assert(s1.stickySign1 == vmhud::kSignNoPassingStart);
+  assert(s1.upcomingSign1 == vmhud::kSignResidentialStart);
+  assert(s1.upcomingSign1DistM == 300);
+  assert(s1.upcomingSign2 == vmhud::kSignNone);
+
+  // Calling again without change must NOT bump seq.
+  uint32_t seq1b = 0;
+  (void)eng.osdSnapshot(1050, &seq1b);
+  assert(seq1b == seq1);
+
+  // Enabling camera alerts restores speed camera at slot 1 and bumps seq.
+  eng.setCameraAlertsEnabled(true);
+  uint32_t seq2 = 0;
+  const vmhud_ble::OsdSnapshot s2 = eng.osdSnapshot(1100, &seq2);
+  assert(seq2 != seq1);
+  assert(s2.upcomingSign1 == vmhud::kSignSpeedCamera);
+  assert(s2.upcomingSign1DistM == 150);
+  assert(s2.upcomingSign2 == vmhud::kSignResidentialStart);
+  assert(s2.upcomingSign2DistM == 300);
+  printf("  [PASS] testCameraAlertsAndPromotion\n");
+}
+
+void testCanSpeedPriorityAndGpsFallback() {
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/nonexistent_bridge.log", "/nonexistent_bled.log");
+  wireHarness(h, eng);
+  eng.onBleConnect(1000);
+  eng.onH50SubChange(1, 1000);
+
+  const uint8_t spPayload[5] = {60, 0, 0, 0, 0};
+  uint8_t spEnc[32];
+  size_t spLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, spPayload, sizeof(spPayload), 100u,
+      spEnc, sizeof(spEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc, spLen, 1000);
+
+  // H50 GPS speed = 42 km/h
+  const uint8_t gpsPayload[1] = {42};
+  uint8_t gpsEnc[32];
+  size_t gpsLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdUpdateGpsSpeed, gpsPayload, sizeof(gpsPayload), 101u,
+      gpsEnc, sizeof(gpsEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(gpsEnc, gpsLen, 1000);
+  eng.tick(1000);
+
+  assert(eng.osdSnapshot(1000).displaySpeedKmh == 42);
+
+  // CAN speed = 55 km/h supersedes GPS speed while fresh
+  eng.onCanSpeed(55, 0, 1200);
+  assert(eng.osdSnapshot(1500).displaySpeedKmh == 55);
+  assert(!eng.osdSnapshot(1500).overspeed);
+
+  // CAN speed = 68 km/h overspeed
+  eng.onCanSpeed(68, 1, 2000);
+  assert(eng.osdSnapshot(2000).displaySpeedKmh == 68);
+  assert(eng.osdSnapshot(2000).overspeed);
+
+  // After CAN goes stale (> 5 s), falls back to fresh GPS speed if updated
+  eng.onH50Write(gpsEnc, gpsLen, 7500);
+  assert(eng.osdSnapshot(7600).displaySpeedKmh == 42);
+
+  // Clearing CAN speed with -1 falls back cleanly
+  eng.onCanSpeed(-1, -1, 7700);
+  assert(eng.osdSnapshot(7700).displaySpeedKmh == 42);
+  // Both stale -> -1
+  assert(eng.osdSnapshot(15000).displaySpeedKmh == -1);
+  printf("  [PASS] testCanSpeedPriorityAndGpsFallback\n");
+}
+
+void testOsdSnapshotUltraAndSeq() {
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/nonexistent_bridge.log", "/nonexistent_bled.log");
+  wireHarness(h, eng);
+  eng.onBleConnect(1000);
+  eng.onH50SubChange(1, 1000);
+
+  // Direction info: TurnLeft (31 -> Mazda icon 2), 350m, "Le Loi"
+  uint8_t dirPayload[12] = {vmhud::kH50ManeuverTurnLeft, 0, 0x01, 0x5E, 0, 0, 'L', 'e', ' ', 'L', 'o', 'i'};
+  uint8_t dirEnc[32];
+  size_t dirLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdDirectionInfo, dirPayload, sizeof(dirPayload), 100u,
+      dirEnc, sizeof(dirEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(dirEnc, dirLen, 1000);
+
+  // Lane info: 3 active lanes (Straight, StraightLeft, Right) in 11-byte H50 0x05 format
+  const uint8_t lanePayload[11] = {
+      1, 9, 0, 0,
+      vmhud::kH50LaneStraight,
+      vmhud::kH50LaneStraightLeft,
+      vmhud::kH50LaneRight,
+      0, 0, 0, 0,
+  };
+  uint8_t laneEnc[32];
+  size_t laneLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdLaneInfo, lanePayload, sizeof(lanePayload), 101u,
+      laneEnc, sizeof(laneEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(laneEnc, laneLen, 1000);
+  eng.tick(1000);
+
+  uint32_t seq = 0;
+  const vmhud_ble::OsdSnapshot snap = eng.osdSnapshot(1000, &seq);
+  assert(snap.navActive);
+  assert(snap.navIcon == 2);
+  assert(snap.navDistM == 350);
+  assert(snap.laneActive);
+  assert(snap.laneCount == 3);
+  assert(seq >= 1);
+  printf("  [PASS] testOsdSnapshotUltraAndSeq\n");
+}
+
+void testLeSupportedStatesSummary() {
+  char buf[160];
+  // BT 4.0 mask (bits 0..28, no bit 38 / 41)
+  const uint8_t bt40[8] = {0xFF, 0xFF, 0xFF, 0x1F, 0x00, 0x00, 0x00, 0x00};
+  vmhud_ble::parseLeSupportedStatesSummary(bt40, buf, sizeof(buf));
+  assert(strstr(buf, "LE_States=0x000000001fffffff") != nullptr);
+  assert(strstr(buf, "slave_pscan=1") != nullptr);
+  assert(strstr(buf, "slave_ascan=1") != nullptr);
+  assert(strstr(buf, "init_master=1") != nullptr);
+  assert(strstr(buf, "conn_adv_slave=0") != nullptr);
+  assert(strstr(buf, "init_slave=0") != nullptr);
+
+  // BT 4.1+ full 42-bit mask (0x000003ffffffffff)
+  const uint8_t bt41[8] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x03, 0x00, 0x00};
+  vmhud_ble::parseLeSupportedStatesSummary(bt41, buf, sizeof(buf));
+  assert(strstr(buf, "LE_States=0x000003ffffffffff") != nullptr);
+  assert(strstr(buf, "conn_adv_slave=1") != nullptr);
+  assert(strstr(buf, "init_slave=1") != nullptr);
+  printf("  [PASS] testLeSupportedStatesSummary\n");
+}
+
+void testSha1AndWsAcceptKey() {
+  // Official RFC 6455 Section 1.3 handshake test vector
+  char accept[32] = {};
+  assert(vmhud_ble::computeWsAcceptKey("dGhlIHNhbXBsZSBub25jZQ==", accept));
+  assert(strcmp(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") == 0);
+  // Reject too-short key
+  assert(!vmhud_ble::computeWsAcceptKey("short", accept));
+  printf("  [PASS] testSha1AndWsAcceptKey\n");
+}
+
+static void wsPump(vmhud_ble::OsdWsServer &srv,
+                   int cfd,
+                   std::string &rxBuf,
+                   const vmhud_ble::OsdSnapshot &snap,
+                   uint32_t snapSeq,
+                   int iters = 15,
+                   uint64_t nowMs = 1000) {
+  for (int iter = 0; iter < iters; ++iter) {
+    struct pollfd pfds[8];
+    size_t n = srv.fillPollFds(pfds, 8);
+    assert(n < 8);
+    pfds[n].fd = cfd;
+    pfds[n].events = POLLIN;
+    pfds[n].revents = 0;
+    int pr = poll(pfds, static_cast<nfds_t>(n + 1), 10);
+    srv.handlePollEvents(pfds, n, snap, snapSeq, nowMs + static_cast<uint64_t>(iter));
+    if (pr > 0 && (pfds[n].revents & (POLLIN | POLLHUP))) {
+      char buf[1024];
+      ssize_t rn = recv(cfd, buf, sizeof(buf), MSG_DONTWAIT);
+      if (rn > 0) {
+        rxBuf.append(buf, static_cast<size_t>(rn));
+      } else if (rn == 0) {
+        break;
+      }
+    }
+  }
+}
+
+static void wsSendMaskedFrame(int cfd, uint8_t opcode, const uint8_t *payload, size_t len) {
+  const uint8_t mask[4] = {0x37, 0xFA, 0x21, 0x3D};
+  std::vector<uint8_t> frame;
+  frame.push_back(static_cast<uint8_t>(0x80u | (opcode & 0x0Fu)));
+  if (len <= 125u) {
+    frame.push_back(static_cast<uint8_t>(0x80u | len));
+  } else {
+    frame.push_back(static_cast<uint8_t>(0x80u | 126u));
+    frame.push_back(static_cast<uint8_t>((len >> 8) & 0xFFu));
+    frame.push_back(static_cast<uint8_t>(len & 0xFFu));
+  }
+  frame.insert(frame.end(), mask, mask + 4);
+  for (size_t i = 0; i < len; ++i) {
+    frame.push_back(static_cast<uint8_t>(payload[i] ^ mask[i & 3u]));
+  }
+  ssize_t wn = send(cfd, frame.data(), frame.size(), 0);
+  assert(wn == static_cast<ssize_t>(frame.size()));
+}
+
+static bool wsPopServerFrame(std::string &buf, uint8_t &outOpcode, std::string &outPayload) {
+  if (buf.size() < 2u) return false;
+  const uint8_t b0 = static_cast<uint8_t>(buf[0]);
+  const uint8_t b1 = static_cast<uint8_t>(buf[1]);
+  assert((b1 & 0x80u) == 0u);  // server -> client frames must be unmasked
+  size_t plen = b1 & 0x7Fu;
+  size_t off = 2u;
+  if (plen == 126u) {
+    if (buf.size() < 4u) return false;
+    plen = (static_cast<size_t>(static_cast<uint8_t>(buf[2])) << 8) |
+           static_cast<size_t>(static_cast<uint8_t>(buf[3]));
+    off = 4u;
+  }
+  if (buf.size() < off + plen) return false;
+  outOpcode = b0 & 0x0Fu;
+  outPayload.assign(buf.data() + off, plen);
+  buf.erase(0, off + plen);
+  return true;
+}
+
+static int tcpConnectLoopback(uint16_t port) {
+  int cfd = socket(AF_INET, SOCK_STREAM, 0);
+  assert(cfd >= 0);
+  struct sockaddr_in addr {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(port);
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  assert(connect(cfd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+  return cfd;
+}
+
+void testOsdWsServerLoopback() {
+  const char *prefsPath = "/tmp/test_vmhud_osd_ws_prefs";
+  const char *tok = "0123456789abcdef0123456789abcdef";
+  unlink(prefsPath);
+
+  struct CbState {
+    int calls = 0;
+    vmhud_ble::OsdPrefs last{};
+  } cbs;
+
+  vmhud_ble::OsdWsServer srv;
+  vmhud_ble::OsdPrefs initPrefs;
+  srv.configure(prefsPath, tok, initPrefs,
+                [](void *ctx, const vmhud_ble::OsdPrefs &, const vmhud_ble::OsdPrefs &next) {
+                  auto *s = static_cast<CbState *>(ctx);
+                  ++s->calls;
+                  s->last = next;
+                },
+                &cbs);
+  assert(srv.start("127.0.0.1", 0));
+  assert(srv.boundPort() != 0);
+
+  vmhud_ble::OsdSnapshot snap;
+  snap.vietmapConnected = true;
+  snap.postedSpeedLimit = 60;
+  snap.displaySpeedKmh = 54;
+  snap.overspeed = false;
+  snap.stickySign1 = vmhud::kSignNoPassingStart;
+  snap.upcomingSpeedLimit = 80;
+  snap.upcomingSpeedDistM = 200;
+  snap.laneActive = true;
+  snap.laneCount = 2;
+  snap.lanes[0] = 49;
+  snap.lanes[1] = 1;
+
+  // 1. Bad token rejected with 404 Not Found
+  {
+    int badFd = tcpConnectLoopback(srv.boundPort());
+    std::string badReq =
+        "GET /ws/deadbeefdeadbeefdeadbeefdeadbeef HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    assert(send(badFd, badReq.data(), badReq.size(), 0) == static_cast<ssize_t>(badReq.size()));
+    std::string badRx;
+    wsPump(srv, badFd, badRx, snap, 7);
+    assert(badRx.find("404 Not Found") != std::string::npos);
+    close(badFd);
+  }
+
+  // 2. Valid RFC 6455 handshake + automatic initial JSON push
+  int cfd = tcpConnectLoopback(srv.boundPort());
+  std::string hsReq =
+      std::string("GET /ws/") + tok + " HTTP/1.1\r\n"
+      "Host: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  assert(send(cfd, hsReq.data(), hsReq.size(), 0) == static_cast<ssize_t>(hsReq.size()));
+
+  std::string rx;
+  wsPump(srv, cfd, rx, snap, 7);
+  size_t hdrEnd = rx.find("\r\n\r\n");
+  assert(hdrEnd != std::string::npos);
+  std::string hsResp = rx.substr(0, hdrEnd);
+  assert(hsResp.find("101 Switching Protocols") != std::string::npos);
+  assert(hsResp.find("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") != std::string::npos);
+  rx.erase(0, hdrEnd + 4u);
+
+  uint8_t op = 0;
+  std::string payload;
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(op == 0x1u);
+  assert(payload.find("\"lim\":60") != std::string::npos);
+  assert(payload.find("\"spd\":54") != std::string::npos);
+  assert(payload.find("\"m\":1") != std::string::npos);
+  assert(payload.find("\"cam\":0") != std::string::npos);
+  assert(payload.find("\"la\":0") != std::string::npos);
+  assert(payload.find("\"ln\":[49,1]") != std::string::npos);
+
+  // 3. No duplicate push when state/seq unchanged
+  wsPump(srv, cfd, rx, snap, 7, 5);
+  assert(!wsPopServerFrame(rx, op, payload));
+
+  // 4. Immediate push when snapSeq changes
+  snap.displaySpeedKmh = 61;
+  snap.overspeed = true;
+  wsPump(srv, cfd, rx, snap, 8, 5);
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(op == 0x1u);
+  assert(payload.find("\"spd\":61") != std::string::npos);
+  assert(payload.find("\"ov\":1") != std::string::npos);
+
+  // 5. Client Ping (0x89) -> server Pong (0x8A) echoing exact payload
+  const uint8_t pingData[4] = {'p', 'i', 'n', 'g'};
+  wsSendMaskedFrame(cfd, 0x9u, pingData, sizeof(pingData));
+  wsPump(srv, cfd, rx, snap, 8, 5);
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(op == 0xAu);
+  assert(payload == "ping");
+
+  // 6. Client Text save command -> callback + persistence + push ACK
+  const char *saveCmd = "save/5/120/40/85/1/1/0/3/1/7";
+  wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(saveCmd), strlen(saveCmd));
+  wsPump(srv, cfd, rx, snap, 8, 5);
+  assert(cbs.calls == 1);
+  assert(cbs.last.mode == 5 && cbs.last.x == 120 && cbs.last.y == 40);
+  assert(cbs.last.opacity == 85 && cbs.last.cameraAlerts == 1 && cbs.last.overTol == 3);
+  assert(cbs.last.liveActivity == 0 && cbs.last.debug == 1 && cbs.last.rev == 7);
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(op == 0x1u);
+  assert(payload.find("\"m\":5") != std::string::npos);
+  assert(payload.find("\"cam\":1") != std::string::npos);
+
+  vmhud_ble::OsdPrefs reloaded;
+  assert(vmhud_ble::loadOsdPrefs(prefsPath, reloaded));
+  assert(reloaded.mode == 5 && reloaded.x == 120 && reloaded.y == 40);
+  assert(reloaded.opacity == 85 && reloaded.cameraAlerts == 1 && reloaded.overTol == 3);
+  assert(reloaded.liveActivity == 0 && reloaded.debug == 1 && reloaded.rev == 7);
+
+  // 7. Invalid save bounds ignored (prefs untouched)
+  const char *badSave = "save/9/120/40/85/1/1/0/3/1/8";
+  wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(badSave), strlen(badSave));
+  wsPump(srv, cfd, rx, snap, 8, 5);
+  assert(cbs.calls == 1);
+  assert(srv.prefs().mode == 5 && srv.prefs().rev == 7);
+
+  // 8. Client Close frame (0x88) -> server echoes Close frame cleanly
+  const uint8_t closeCode[2] = {0x03, 0xE8};  // 1000 Normal Closure
+  wsSendMaskedFrame(cfd, 0x8u, closeCode, sizeof(closeCode));
+  wsPump(srv, cfd, rx, snap, 8, 5);
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(op == 0x8u);
+
+  close(cfd);
+  srv.stop();
+  unlink(prefsPath);
+  printf("  [PASS] testOsdWsServerLoopback\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1334,6 +1769,13 @@ int main() {
   testLogPullTailCapWithDeflate();
   testOverTolAndCanOverspeed();
   testUpcomingAlertPersistsWhileStationaryUntilCleared();
+  testLiveActivityToggle();
+  testCameraAlertsAndPromotion();
+  testCanSpeedPriorityAndGpsFallback();
+  testOsdSnapshotUltraAndSeq();
+  testLeSupportedStatesSummary();
+  testSha1AndWsAcceptKey();
+  testOsdWsServerLoopback();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

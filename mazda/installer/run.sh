@@ -186,10 +186,121 @@ patch_disclaimer() {
   rm -f /tmp/oaam.sysapp
 }
 
+strip_vmhud_osd_block() {
+  src="$1"; dst="$2"
+  awk '
+    $0 == "/* VMHUD_OSD_BEGIN */" { if (blk || ++seen > 1) bad = 1; blk = 1; next }
+    $0 == "/* VMHUD_OSD_END */"   { if (!blk) bad = 1; blk = 0; next }
+    !blk { print }
+    END { if (bad || blk) exit 1 }
+  ' "$src" > "$dst"
+}
+
+patch_vmhud_osd() {
+  OSD_SRC="${MYDIR}/vmhud-osd"
+  OSD_DIR="/data_persist/vmhud-osd"
+  SYSAPP="/jci/gui/apps/system/js/systemApp.js"
+  if [ ! -s "${OSD_SRC}/vmhud_osd.js" ] || [ ! -d "${OSD_SRC}/icons" ]; then
+    echo "WARNING: vmhud-osd payload absent, skipping Opera overlay install"
+    return 0
+  fi
+  if [ ! -f "$SYSAPP" ]; then
+    echo "WARNING: ${SYSAPP} absent, skipping Opera overlay install"
+    return 0
+  fi
+
+  mkdir -p "${OSD_DIR}/icons"
+  chmod 0755 "${OSD_DIR}" "${OSD_DIR}/icons" 2>/dev/null || true
+  cp -f "${OSD_SRC}/icons"/*.png "${OSD_DIR}/icons/" 2>/dev/null || {
+    echo "WARNING: failed to copy OSD icons"
+    return 0
+  }
+  chmod 0644 "${OSD_DIR}/icons"/*.png 2>/dev/null || true
+
+  osd_tok=""
+  if [ -r "${OSD_DIR}/token" ]; then
+    read -r osd_tok < "${OSD_DIR}/token" || osd_tok=""
+  fi
+  case "$osd_tok" in
+    *[!0-9a-f]*|"") osd_tok="" ;;
+  esac
+  if [ "${#osd_tok}" -ne 32 ]; then
+    osd_tok=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+  fi
+  if [ "${#osd_tok}" -ne 32 ]; then
+    echo "WARNING: failed to generate OSD token, skipping Opera overlay install"
+    return 0
+  fi
+  printf '%s\n' "$osd_tok" > "${OSD_DIR}/token.tmp" &&
+    chmod 0600 "${OSD_DIR}/token.tmp" &&
+    mv -f "${OSD_DIR}/token.tmp" "${OSD_DIR}/token"
+
+  if [ ! -f "${OSD_DIR}/prefs" ]; then
+    init_tol=0
+    if [ -r /data_persist/vmhud-ble/over_tol ]; then
+      read -r t < /data_persist/vmhud-ble/over_tol || t=0
+      case "$t" in
+        [0-9]|1[0-9]|20) init_tol="$t" ;;
+      esac
+    fi
+    cat > "${OSD_DIR}/prefs.tmp" <<EOF
+mode=1
+x=610
+y=24
+opacity=100
+show_speed=1
+camera_alerts=0
+live_activity=0
+over_tol=${init_tol}
+debug=0
+rev=0
+EOF
+    chmod 0600 "${OSD_DIR}/prefs.tmp" && mv -f "${OSD_DIR}/prefs.tmp" "${OSD_DIR}/prefs"
+    echo "  created default ${OSD_DIR}/prefs (mode=1, live_activity=0)"
+  else
+    echo "  preserving existing ${OSD_DIR}/prefs"
+  fi
+
+  bak_orig "$SYSAPP"
+  if ! strip_vmhud_osd_block "$SYSAPP" /tmp/oaam.sysapp.clean; then
+    echo "WARNING: unexpected VMHUD_OSD markers in ${SYSAPP}, skipping overlay patch"
+    rm -f /tmp/oaam.sysapp.clean
+    return 0
+  fi
+  anchor=$(awk '/^framework\.registerAppLoaded\("system"/ { n++; line = NR } END { if (n == 1) print line }' /tmp/oaam.sysapp.clean)
+  if [ -z "$anchor" ]; then
+    echo "WARNING: registerAppLoaded anchor not found in ${SYSAPP}, skipping overlay patch"
+    rm -f /tmp/oaam.sysapp.clean
+    return 0
+  fi
+  {
+    head -n "$((anchor - 1))" /tmp/oaam.sysapp.clean
+    printf '/* VMHUD_OSD_BEGIN */\nwindow.VMHudOsdToken="%s";\n' "$osd_tok"
+    cat "${OSD_SRC}/vmhud_osd.js"
+    printf '\n/* VMHUD_OSD_END */\n'
+    tail -n "+${anchor}" /tmp/oaam.sysapp.clean
+  } > /tmp/oaam.sysapp.osd
+  if grep -q 'window\.VMHudOsdToken=' /tmp/oaam.sysapp.osd &&
+     grep -q '/\* VMHUD_OSD_END \*/' /tmp/oaam.sysapp.osd &&
+     safe_replace /tmp/oaam.sysapp.osd "$SYSAPP"; then
+    echo "installed VMHUD OSD overlay into ${SYSAPP}"
+  else
+    echo "WARNING: failed to inject VMHUD OSD overlay into ${SYSAPP}, left untouched"
+  fi
+  rm -f /tmp/oaam.sysapp.clean /tmp/oaam.sysapp.osd
+}
+
 restore_disclaimer() {
   SYSAPP="/jci/gui/apps/system/js/systemApp.js"
   [ -f "$SYSAPP" ] || return 0
   if ! restore_orig "$SYSAPP"; then
+    if grep -q '/\* VMHUD_OSD_BEGIN \*/' "$SYSAPP" 2>/dev/null; then
+      if strip_vmhud_osd_block "$SYSAPP" /tmp/oaam.sysapp.clean &&
+         safe_replace /tmp/oaam.sysapp.clean "$SYSAPP"; then
+        echo "  stripped VMHUD_OSD block from ${SYSAPP}"
+      fi
+      rm -f /tmp/oaam.sysapp.clean
+    fi
     if grep -q "this\._disclaimerTime\.remaining = 100;" "$SYSAPP"; then
       sed 's/this\._disclaimerTime\.remaining = 100;/this._disclaimerTime.remaining = 3500;/g' "$SYSAPP" > /tmp/oaam.sysapp
       if safe_replace /tmp/oaam.sysapp "$SYSAPP"; then
@@ -760,6 +871,8 @@ collect_diag_logs() {
     echo "boot_strikes=$(cat /data_persist/vmhud-ble/boot_strikes 2>/dev/null)"
     echo "bds_mount=$(grep BdsConfiguration /proc/mounts 2>/dev/null)"
     echo "shim.json: $(cat /tmp/vmhud-ble/shim.json 2>/dev/null)"
+    echo "=== VMHUD-OSD PREFS ==="
+    cat /data_persist/vmhud-osd/prefs 2>/dev/null || echo "(absent)"
     echo "=== LIBS ==="; ls -la "${MOD_DIR}/" 2>/dev/null
     echo "=== CONF ==="; cat "${MOD_DIR}/libpatch.conf" 2>/dev/null
     echo "=== /tmp STATE ==="
@@ -1084,6 +1197,9 @@ then
       echo "WARNING: ${MASTER} absent, NaviSupported not set"
     fi
     patch_disclaimer
+    if [ "$BRIDGE_MODE" = "cmu" ]; then
+      patch_vmhud_osd
+    fi
     echo "--- optimizing CMU startup services ---"
     for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do
       [ -f "$conf" ] && optimize_sm_conf "$conf" "$MODE"
@@ -1205,7 +1321,7 @@ else
     rm -f "${MOD_DIR}/splim_seriald" && echo "Removed splim_seriald"
     rm -f /data_persist/splim_seriald_start.sh && echo "Removed splim_seriald_start.sh"
     killall -q vmhud_bled 2>/dev/null || true
-    rm -rf /data_persist/vmhud-ble && echo "Removed /data_persist/vmhud-ble"
+    rm -rf /data_persist/vmhud-ble /data_persist/vmhud-osd && echo "Removed /data_persist/vmhud-ble and /data_persist/vmhud-osd"
     rm -f /jci/scripts/vmhud-ble-before-bds.sh /jci/scripts/vmhud-ble-start.sh && echo "Removed vmhud-ble boot scripts"
     rm -f /data_persist/splim_seriald.lock /data_persist/splim /data_persist/splim.tmp \
           /tmp/splim_seriald.lock /tmp/vmhud_bled.lock /tmp/splim /tmp/splim.tmp \

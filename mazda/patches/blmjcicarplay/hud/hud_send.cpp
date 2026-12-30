@@ -553,8 +553,17 @@ extern "C" void hud_vdt_speed_cb(void *conn, uint16_t raw, void *user)
              static_cast<unsigned>(raw), static_cast<unsigned>(kmh));
     }
 
-    if (kmh != prev && g_splim_active.load(std::memory_order_relaxed)) {
-        wake_sender();
+    if (kmh != prev) {
+        static std::atomic<int64_t> s_last_vdt_wake_ms{0};
+        if (g_splim_active.load(std::memory_order_relaxed)) {
+            wake_sender();
+        } else {
+            const int64_t last_w = s_last_vdt_wake_ms.load(std::memory_order_relaxed);
+            if ((now - last_w) >= 200LL) {
+                s_last_vdt_wake_ms.store(now, std::memory_order_relaxed);
+                wake_sender();
+            }
+        }
     }
 }
 
@@ -582,14 +591,24 @@ extern "C" void hud_bcm_speed_cb(void *conn, uint32_t raw, void *user)
              static_cast<unsigned>(raw), static_cast<unsigned>(kmh));
     }
 
-    if (kmh != prev && g_splim_active.load(std::memory_order_relaxed)) {
-        wake_sender();
+    if (kmh != prev) {
+        static std::atomic<int64_t> s_last_bcm_wake_ms{0};
+        if (g_splim_active.load(std::memory_order_relaxed)) {
+            wake_sender();
+        } else {
+            const int64_t last_w = s_last_bcm_wake_ms.load(std::memory_order_relaxed);
+            if ((now - last_w) >= 200LL) {
+                s_last_bcm_wake_ms.store(now, std::memory_order_relaxed);
+                wake_sender();
+            }
+        }
     }
 }
 
-// Non-blocking 1-byte datagram to vmhud_bled (@vmhud_can) on CAN overspeed change.
-// Returns true iff the datagram was accepted by the peer socket.
-static bool send_can_over_byte(char code)
+// Non-blocking 4-byte datagram to vmhud_bled (@vmhud_can) carrying live CAN speed
+// and overspeed state: ['S', over_state (-1/0/1), speed_lo, speed_hi].
+// speed_kmh = -1 (0xFFFF) marks unavailable/stale vehicle speed.
+static bool send_can_telemetry(int8_t over_state, int16_t speed_kmh)
 {
 #ifdef __linux__
     static int s_can_fd = -1;
@@ -602,6 +621,14 @@ static bool send_can_over_byte(char code)
         if (fdfl >= 0) (void)::fcntl(fd, F_SETFD, fdfl | FD_CLOEXEC);
         s_can_fd = fd;
     }
+
+    const uint16_t spd_u16 = (speed_kmh >= 0) ? static_cast<uint16_t>(speed_kmh) : 0xFFFFu;
+    const uint8_t pkt[4] = {
+        static_cast<uint8_t>('S'),
+        static_cast<uint8_t>(over_state),
+        static_cast<uint8_t>(spd_u16 & 0xFFu),
+        static_cast<uint8_t>((spd_u16 >> 8) & 0xFFu),
+    };
 
     struct sockaddr_un addr;
     std::memset(&addr, 0, sizeof(addr));
@@ -616,11 +643,11 @@ static bool send_can_over_byte(char code)
 #else
     const int flags = MSG_DONTWAIT;
 #endif
-    const ssize_t sent = ::sendto(s_can_fd, &code, 1, flags,
+    const ssize_t sent = ::sendto(s_can_fd, pkt, sizeof(pkt), flags,
                                   reinterpret_cast<const struct sockaddr *>(&addr), addr_len);
-    return sent == 1;
+    return sent == static_cast<ssize_t>(sizeof(pkt));
 #else
-    (void)code;
+    (void)over_state; (void)speed_kmh;
     return false;
 #endif
 }
@@ -1152,7 +1179,9 @@ void *sender_main(void *)
     bool           can_over = false;
     int64_t        can_over_clear_since_ms = 0;
     constexpr int64_t kCanOverClearHoldMs = 1500LL;
-    char           last_sent_can_byte = 0;
+    int8_t         last_sent_can_over = -2;
+    int16_t        last_sent_can_kmh = -2;
+    int64_t        last_can_tx_ms = 0;
     bool           cached_has_inc = false;
     hud_next_splim::IncomingAlert cached_inc_alert = {};
     bool           cached_has_vmnav = false;
@@ -1190,8 +1219,9 @@ void *sender_main(void *)
             ipc_inbox.has_pkt = false;
             ipc_inbox.legacy_wake = false;
             if (!ipc_binary_active) {
-                // Re-sync current CAN overspeed state if vmhud_bled just came up or restarted.
-                last_sent_can_byte = 0;
+                // Re-sync current CAN speed & overspeed state if vmhud_bled just came up or restarted.
+                last_sent_can_over = -2;
+                last_sent_can_kmh = -2;
             }
             ipc_binary_active = true;
             last_ipc_pkt_ms = ipc_inbox.last_pkt_ms;
@@ -1250,43 +1280,58 @@ void *sender_main(void *)
         const int64_t can_ms = g_can_speed_ms.load(std::memory_order_acquire);
         const bool can_fresh = (can_ms > 0) && ((now_ms - can_ms) <= 3000LL);
         bool over = cached_over;
-        if (can_fresh && splim_ok) {
+        if (can_fresh) {
             const uint16_t can_kmh = g_can_speed_kmh.load(std::memory_order_acquire);
-            if (!can_over) {
-                can_over_clear_since_ms = 0;
-                can_over = (can_kmh > static_cast<uint16_t>(splim + cached_over_tol));
-            } else if (cached_over_tol > 0u) {
-                can_over_clear_since_ms = 0;
-                can_over = (can_kmh > splim);
-            } else if (can_kmh > splim) {
-                can_over_clear_since_ms = 0;
-            } else if (can_kmh < splim) {
-                can_over_clear_since_ms = 0;
-                can_over = false;
-            } else {
-                // can_kmh == splim with over_tol == 0: hold briefly before clearing so
-                // 10 Hz BCM rounding at splim+0.50 km/h never flaps HUD / BLE alerts.
-                if (can_over_clear_since_ms == 0) {
-                    can_over_clear_since_ms = now_ms;
-                } else if ((now_ms - can_over_clear_since_ms) >= kCanOverClearHoldMs) {
+            if (splim_ok) {
+                if (!can_over) {
+                    can_over_clear_since_ms = 0;
+                    can_over = (can_kmh > static_cast<uint16_t>(splim + cached_over_tol));
+                } else if (cached_over_tol > 0u) {
+                    can_over_clear_since_ms = 0;
+                    can_over = (can_kmh > splim);
+                } else if (can_kmh > splim) {
+                    can_over_clear_since_ms = 0;
+                } else if (can_kmh < splim) {
                     can_over_clear_since_ms = 0;
                     can_over = false;
+                } else {
+                    // can_kmh == splim with over_tol == 0: hold briefly before clearing so
+                    // 10 Hz BCM rounding at splim+0.50 km/h never flaps HUD / BLE alerts.
+                    if (can_over_clear_since_ms == 0) {
+                        can_over_clear_since_ms = now_ms;
+                    } else if ((now_ms - can_over_clear_since_ms) >= kCanOverClearHoldMs) {
+                        can_over_clear_since_ms = 0;
+                        can_over = false;
+                    }
                 }
+                can_over_active = true;
+                over = can_over;
+            } else {
+                can_over = false;
+                can_over_clear_since_ms = 0;
+                can_over_active = false;
             }
-            can_over_active = true;
-            over = can_over;
-            const char b = can_over ? 'O' : 'o';
-            if (b != last_sent_can_byte && send_can_over_byte(b)) {
-                last_sent_can_byte = b;
+            const int8_t over_state = splim_ok ? (can_over ? 1 : 0) : -1;
+            const int16_t spd_s16 = static_cast<int16_t>(can_kmh);
+            const bool over_tx_changed = (over_state != last_sent_can_over);
+            const bool spd_tx_due = (spd_s16 != last_sent_can_kmh) &&
+                                    ((now_ms - last_can_tx_ms) >= 200LL);
+            if ((over_tx_changed || spd_tx_due) && send_can_telemetry(over_state, spd_s16)) {
+                last_sent_can_over = over_state;
+                last_sent_can_kmh = spd_s16;
+                last_can_tx_ms = now_ms;
             }
         } else {
             can_over = false;
             can_over_clear_since_ms = 0;
-            if (can_over_active || last_sent_can_byte == 'O' || last_sent_can_byte == 'o') {
-                if (send_can_over_byte('C')) {
-                    last_sent_can_byte = 'C';
+            if (can_over_active || last_sent_can_over != -1 || last_sent_can_kmh >= 0) {
+                if (send_can_telemetry(-1, -1)) {
+                    last_sent_can_over = -1;
+                    last_sent_can_kmh = -1;
+                    last_can_tx_ms = now_ms;
                 } else {
-                    last_sent_can_byte = 0;
+                    last_sent_can_over = -2;
+                    last_sent_can_kmh = -2;
                 }
                 can_over_active = false;
             }
@@ -1312,11 +1357,15 @@ void *sender_main(void *)
             cached_over = false;
             can_over = false;
             can_over_clear_since_ms = 0;
-            if (can_over_active || last_sent_can_byte == 'O' || last_sent_can_byte == 'o') {
-                if (send_can_over_byte('C')) {
-                    last_sent_can_byte = 'C';
+            if (can_over_active || last_sent_can_over != -1) {
+                const int16_t spd_s16 = can_fresh ? static_cast<int16_t>(g_can_speed_kmh.load(std::memory_order_acquire)) : -1;
+                if (send_can_telemetry(-1, spd_s16)) {
+                    last_sent_can_over = -1;
+                    last_sent_can_kmh = spd_s16;
+                    last_can_tx_ms = now_ms;
                 } else {
-                    last_sent_can_byte = 0;
+                    last_sent_can_over = -2;
+                    last_sent_can_kmh = -2;
                 }
                 can_over_active = false;
             }

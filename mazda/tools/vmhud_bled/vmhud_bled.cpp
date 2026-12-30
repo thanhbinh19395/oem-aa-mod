@@ -28,6 +28,7 @@
 #include "ble_gatt_server.h"
 #include "common/vmhud_ipc.h"
 #include "hci_le_transport.h"
+#include "osd_ws_server.h"
 #include "vmhud_engine.h"
 
 namespace {
@@ -57,7 +58,10 @@ constexpr const char *kCanSockName     = "vmhud_can";
 constexpr const char *kOverTolPersistDir  = "/data_persist/vmhud-ble";
 constexpr const char *kOverTolPersistTmp  = "/data_persist/vmhud-ble/over_tol.tmp";
 constexpr const char *kOverTolPersistPath = "/data_persist/vmhud-ble/over_tol";
-constexpr const char *kDefaultTtyLe    = "/tmp/vmhud-ble/ttyLE";
+constexpr const char *kOsdPrefsPath       = "/data_persist/vmhud-osd/prefs";
+constexpr const char *kOsdTokenPath       = "/data_persist/vmhud-osd/token";
+constexpr uint16_t    kOsdWsPort          = 8986u;
+constexpr const char *kDefaultTtyLe       = "/tmp/vmhud-ble/ttyLE";
 
 volatile sig_atomic_t g_stop = 0;
 int g_lockFd = -1;
@@ -217,16 +221,25 @@ uint8_t loadPersistedOverTol() {
 
 void drainCanSocket(vmhud_ble::VmhudEngine &engine) {
   if (g_canFd < 0) return;
-  char buf[64];
+  uint8_t buf[64];
   ssize_t n;
   while ((n = recv(g_canFd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
     const uint64_t nowMs = vmhud_ble::monotonicMs();
+    if (n == 4 && buf[0] == 'S') {
+      const int8_t overState = static_cast<int8_t>(buf[1]);
+      const uint16_t rawSpd = static_cast<uint16_t>(buf[2]) |
+                              (static_cast<uint16_t>(buf[3]) << 8);
+      const int16_t kmh = (rawSpd == 0xFFFFu) ? -1 : static_cast<int16_t>(rawSpd);
+      engine.onCanSpeed(kmh, overState, nowMs);
+      continue;
+    }
     for (ssize_t i = 0; i < n; ++i) {
-      if (buf[i] == 'O') {
+      const char ch = static_cast<char>(buf[i]);
+      if (ch == 'O') {
         engine.onCanOverspeed(1, nowMs);
-      } else if (buf[i] == 'o') {
+      } else if (ch == 'o') {
         engine.onCanOverspeed(0, nowMs);
-      } else if (buf[i] == 'C') {
+      } else if (ch == 'C') {
         engine.onCanOverspeed(-1, nowMs);
       }
     }
@@ -288,9 +301,10 @@ enum TmpSlot {
 };
 
 struct DaemonCtx {
-  vmhud_ble::HciLeTransport *hci;
-  vmhud_ble::BleGattServer  *gatt;
-  vmhud_ble::VmhudEngine    *engine;
+  vmhud_ble::HciLeTransport *hci = nullptr;
+  vmhud_ble::BleGattServer  *gatt = nullptr;
+  vmhud_ble::VmhudEngine    *engine = nullptr;
+  vmhud_ble::OsdWsServer    *osd = nullptr;
   VmhudIpcPacket             ipcState;
   bool                       ipcDirty = false;
   bool                       tmpDirty[5] = {};
@@ -521,7 +535,7 @@ void cbWakeHud(void *ctx, char code) {
   notifyHudEvent(code);
 }
 
-void cbSetDebugMode(void *, int enabled) {
+void applyDebugModeLocal(int enabled) {
   if (enabled) {
     (void)atomicWriteFile(kDebugFlagTmp, kDebugFlagPath, "1\n", 2u);
     g_debugEnabled = true;
@@ -536,7 +550,7 @@ void cbSetDebugMode(void *, int enabled) {
   }
 }
 
-void cbSetOverTol(void *ctx, uint8_t tol) {
+void persistOverTolLocal(DaemonCtx *d, uint8_t tol) {
   const uint8_t clamped = (tol <= 20u) ? tol : 20u;
   struct stat st {};
   if (stat(kOverTolPersistDir, &st) == 0 && S_ISDIR(st.st_mode)) {
@@ -546,10 +560,62 @@ void cbSetOverTol(void *ctx, uint8_t tol) {
       (void)atomicWriteFile(kOverTolPersistTmp, kOverTolPersistPath, buf, static_cast<size_t>(n));
     }
   }
-  auto *d = static_cast<DaemonCtx *>(ctx);
   if (d) {
     d->ipcState.over_tol = clamped;
     (void)pushIpcSnapshot(d);
+  }
+}
+
+void cbSetDebugMode(void *ctx, int enabled) {
+  applyDebugModeLocal(enabled);
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (d && d->osd) {
+    vmhud_ble::OsdPrefs p = d->osd->prefs();
+    const uint8_t want = enabled ? 1u : 0u;
+    if (p.debug != want) {
+      p.debug = want;
+      if (p.rev < 2147483647u) ++p.rev;
+      else p.rev = 1u;
+      d->osd->updatePrefsExternal(p);
+    }
+  }
+}
+
+void cbSetOverTol(void *ctx, uint8_t tol) {
+  const uint8_t clamped = (tol <= 20u) ? tol : 20u;
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  persistOverTolLocal(d, clamped);
+  if (d && d->osd) {
+    vmhud_ble::OsdPrefs p = d->osd->prefs();
+    if (p.overTol != clamped) {
+      p.overTol = clamped;
+      if (p.rev < 2147483647u) ++p.rev;
+      else p.rev = 1u;
+      d->osd->updatePrefsExternal(p);
+    }
+  }
+}
+
+void onOsdPrefsChanged(void *ctx, const vmhud_ble::OsdPrefs &prev, const vmhud_ble::OsdPrefs &next) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (!d || !d->engine) return;
+  if (next.liveActivity != prev.liveActivity) {
+    d->engine->setLiveActivityEnabled(next.liveActivity != 0u);
+    bledLogf(0, "OSD live_activity=%u", static_cast<unsigned>(next.liveActivity));
+  }
+  if (next.cameraAlerts != prev.cameraAlerts) {
+    d->engine->setCameraAlertsEnabled(next.cameraAlerts != 0u);
+    bledLogf(0, "OSD camera_alerts=%u", static_cast<unsigned>(next.cameraAlerts));
+  }
+  if (next.overTol != prev.overTol) {
+    d->engine->setOverTol(next.overTol);
+    persistOverTolLocal(d, next.overTol);
+    bledLogf(0, "OSD over_tol=%u", static_cast<unsigned>(next.overTol));
+  }
+  if (next.debug != prev.debug) {
+    d->engine->setDebugEnabled(next.debug != 0u);
+    applyDebugModeLocal(next.debug ? 1 : 0);
+    notifyHudEvent(next.debug ? 'D' : 'd');
   }
 }
 
@@ -714,30 +780,60 @@ int main(int argc, char **argv) {
   initWakeSocket();
   initCanSocket();
 
-  // Auto-reset ephemeral HUD & debug flags on daemon start.
+  // Auto-reset ephemeral HUD state on daemon start.
   cbClearSplim(nullptr);
   cbClearOver(nullptr);
   cbClearNav(nullptr);
   cbClearLane(nullptr);
   cbClearNextSplim(nullptr);
-  unlink(kDebugFlagPath);
-  unlink(kDebugFlagTmp);
-  unlink(kBledLogPath);
-  g_debugEnabled = false;
+
+  vmhud_ble::OsdPrefs osdPrefs;
+  if (!vmhud_ble::loadOsdPrefs(kOsdPrefsPath, osdPrefs)) {
+    osdPrefs.overTol = loadPersistedOverTol();
+  }
+
+  if (osdPrefs.debug != 0u) {
+    applyDebugModeLocal(1);
+  } else {
+    unlink(kDebugFlagPath);
+    unlink(kDebugFlagTmp);
+    unlink(kBledLogPath);
+    g_debugEnabled = false;
+  }
 
   vmhud_ble::BleGattServer gatt("VIETMAP-HUD-H50");
   vmhud_ble::HciLeTransport hci;
   vmhud_ble::VmhudEngine engine(gatt, kBridgeLogPath, kBledLogPath,
                                 kDaemonLogPath, kShimJsonPath, kMuxLogPath, kBootLogPath);
+  vmhud_ble::OsdWsServer osdServer;
 
-  const uint8_t initOverTol = loadPersistedOverTol();
+  const uint8_t initOverTol = osdPrefs.overTol;
   DaemonCtx dctx;
   dctx.hci = &hci;
   dctx.gatt = &gatt;
   dctx.engine = &engine;
+  dctx.osd = &osdServer;
   vmhud_ipc_init(&dctx.ipcState);
   dctx.ipcState.over_tol = initOverTol;
   engine.setOverTol(initOverTol);
+  engine.setLiveActivityEnabled(osdPrefs.liveActivity != 0u);
+  engine.setCameraAlertsEnabled(osdPrefs.cameraAlerts != 0u);
+  engine.setDebugEnabled(osdPrefs.debug != 0u);
+
+  char osdToken[33] = {};
+  if (vmhud_ble::loadOsdToken(kOsdTokenPath, osdToken)) {
+    osdServer.configure(kOsdPrefsPath, osdToken, osdPrefs, onOsdPrefsChanged, &dctx);
+    if (osdServer.start("127.0.0.1", kOsdWsPort)) {
+      fprintf(stderr, "[VMHUD-BLE] OSD WS listening on 127.0.0.1:%u\n",
+              static_cast<unsigned>(osdServer.boundPort()));
+    } else {
+      bledLogf(1, "OSD WS bind failed on 127.0.0.1:%u: %s",
+               static_cast<unsigned>(kOsdWsPort), strerror(errno));
+    }
+  } else {
+    osdServer.configure(kOsdPrefsPath, "", osdPrefs, onOsdPrefsChanged, &dctx);
+    bledLogf(0, "OSD WS disabled (no valid token at %s)", kOsdTokenPath);
+  }
 
   vmhud_ble::GattCallbacks gcb;
   gcb.ctx = &dctx;
@@ -833,16 +929,34 @@ int main(int argc, char **argv) {
     if (!hci.isSeqpacketMode() && !hci.isConnected() && (dctx.needReAdv || waitingLeReady) && pollMs > 250) {
       pollMs = 250;
     }
-    bool canReady = false;
-    if (!hci.pollOnce(pollMs, g_canFd, &canReady)) {
+    struct pollfd extraPfds[8];
+    size_t extraCount = 0;
+    int canIdx = -1;
+    if (g_canFd >= 0) {
+      canIdx = static_cast<int>(extraCount);
+      extraPfds[extraCount].fd = g_canFd;
+      extraPfds[extraCount].events = POLLIN;
+      extraPfds[extraCount].revents = 0;
+      ++extraCount;
+    }
+    const size_t httpStart = extraCount;
+    const size_t httpCount = osdServer.fillPollFds(extraPfds + httpStart, 8u - httpStart);
+    extraCount += httpCount;
+
+    if (!hci.pollMulti(extraPfds, static_cast<nfds_t>(extraCount), pollMs)) {
       bledLogf(1, "LE transport lost on %s", ttyLePath);
       break;
     }
-    if (canReady) {
+    if (canIdx >= 0 && (extraPfds[canIdx].revents & POLLIN)) {
       drainCanSocket(engine);
     }
     const uint64_t nowMs = vmhud_ble::monotonicMs();
     engine.tick(nowMs);
+    if (osdServer.isRunning()) {
+      uint32_t snapSeq = 0;
+      const vmhud_ble::OsdSnapshot &snap = engine.osdSnapshot(nowMs, &snapSeq);
+      osdServer.handlePollEvents(extraPfds + httpStart, httpCount, snap, snapSeq, nowMs);
+    }
 
     if (hci.isSeqpacketMode()) {
       // Event-driven @vmhud_le mode: zero shim.json polling!
@@ -961,6 +1075,7 @@ int main(int argc, char **argv) {
     }
   }
 
+  osdServer.stop();
   hci.stopAdvertising();
   if (hci.isConnected()) {
     (void)hci.disconnect(0x13);

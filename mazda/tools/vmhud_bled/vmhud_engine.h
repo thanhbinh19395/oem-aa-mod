@@ -21,6 +21,61 @@
 
 namespace vmhud_ble {
 
+static inline bool isCameraSignCode(uint8_t code) {
+  return code >= 0x20u && code <= 0x23u;
+}
+
+struct OsdSnapshot {
+  bool     vietmapConnected   = false;
+  bool     overspeed          = false;
+  bool     navActive          = false;
+  bool     laneActive         = false;
+  uint8_t  postedSpeedLimit   = 0;
+  int16_t  displaySpeedKmh    = -1;
+  uint8_t  stickySign1        = 0;
+  uint8_t  stickySign2        = 0;
+  uint8_t  upcomingSpeedLimit = 0;
+  uint16_t upcomingSpeedDistM = 0;
+  uint8_t  upcomingSign1      = 0;
+  uint16_t upcomingSign1DistM = 0;
+  uint8_t  upcomingSign2      = 0;
+  uint16_t upcomingSign2DistM = 0;
+  uint8_t  navIcon            = 0;
+  uint32_t navDistM           = 0;
+  char     navRoad[193]       = {};
+  uint8_t  laneCount          = 0;
+  uint8_t  lanes[8]           = {};
+};
+
+inline bool operator==(const OsdSnapshot &a, const OsdSnapshot &b) {
+  if (a.vietmapConnected   != b.vietmapConnected   ||
+      a.overspeed          != b.overspeed          ||
+      a.navActive          != b.navActive          ||
+      a.laneActive         != b.laneActive         ||
+      a.postedSpeedLimit   != b.postedSpeedLimit   ||
+      a.displaySpeedKmh    != b.displaySpeedKmh    ||
+      a.stickySign1        != b.stickySign1        ||
+      a.stickySign2        != b.stickySign2        ||
+      a.upcomingSpeedLimit != b.upcomingSpeedLimit ||
+      a.upcomingSpeedDistM != b.upcomingSpeedDistM ||
+      a.upcomingSign1      != b.upcomingSign1      ||
+      a.upcomingSign1DistM != b.upcomingSign1DistM ||
+      a.upcomingSign2      != b.upcomingSign2      ||
+      a.upcomingSign2DistM != b.upcomingSign2DistM ||
+      a.navIcon            != b.navIcon            ||
+      a.navDistM           != b.navDistM           ||
+      a.laneCount          != b.laneCount) {
+    return false;
+  }
+  if (strcmp(a.navRoad, b.navRoad) != 0) return false;
+  const uint8_t n = (a.laneCount > 8u) ? 8u : a.laneCount;
+  return (n == 0u) || (memcmp(a.lanes, b.lanes, n) == 0);
+}
+
+inline bool operator!=(const OsdSnapshot &a, const OsdSnapshot &b) {
+  return !(a == b);
+}
+
 struct EngineCallbacks {
   void *ctx = nullptr;
   void (*writeSplim)(void *ctx, int limit) = nullptr;
@@ -87,6 +142,24 @@ class VmhudEngine {
     cphForceNotify_ = true;
   }
   bool debugEnabled() const { return debugEnabled_; }
+  void setLiveActivityEnabled(bool en) {
+    if (liveActivityEnabled_ == en) return;
+    liveActivityEnabled_ = en;
+    if (!en) {
+      if (wakeBeaconRequested_ && cb_.stopWakeBeacon) {
+        cb_.stopWakeBeacon(cb_.ctx);
+      }
+      wakeBeaconRequested_ = false;
+    } else {
+      cphForceNotify_ = true;
+    }
+  }
+  bool liveActivityEnabled() const { return liveActivityEnabled_; }
+  void setCameraAlertsEnabled(bool en) {
+    if (cameraAlertsEnabled_ == en) return;
+    cameraAlertsEnabled_ = en;
+  }
+  bool cameraAlertsEnabled() const { return cameraAlertsEnabled_; }
   bool vietmapActive() const {
     return connected_ && (subH50_ || h50RxSeen_) && hudInfoOk_;
   }
@@ -216,13 +289,104 @@ class VmhudEngine {
       canOverspeed_ = (state != 0);
     }
     refreshCphCharacteristic(nowMs);
-    if (subCph_ &&
+    if (liveActivityEnabled_ && subCph_ &&
         (cphForceNotify_ || vmhud::isCphSemanticChange(lastCphNotified_, lastCphBuilt_))) {
       if (gatt_.notifyCphTelemetry(lastCphWire_, lastCphWireLen_)) {
         lastCphNotified_ = lastCphBuilt_;
         cphForceNotify_ = false;
       }
     }
+  }
+
+  // speedKmh < 0 clears CAN speed so display falls back to H50 GPS speed.
+  void onCanSpeed(int16_t speedKmh, int8_t overState, uint64_t nowMs) {
+    if (speedKmh < 0) {
+      canSpeedKmh_ = -1;
+      lastCanSpeedMs_ = 0;
+    } else {
+      canSpeedKmh_ = (speedKmh > 300) ? 300 : speedKmh;
+      lastCanSpeedMs_ = nowMs;
+    }
+    onCanOverspeed(overState, nowMs);
+  }
+
+  const OsdSnapshot &osdSnapshot(uint64_t nowMs, uint32_t *outSeq = nullptr) {
+    OsdSnapshot snap{};
+    const bool vmActive = vietmapActive();
+    snap.vietmapConnected = vmActive;
+
+    const bool canSpeedFresh =
+        canSpeedKmh_ >= 0 && lastCanSpeedMs_ != 0 &&
+        (elapsedSince(nowMs, lastCanSpeedMs_) <= kSpeedStaleMs);
+    const bool gpsSpeedFresh =
+        vmActive && lastSpeedRxMs_ != 0 &&
+        (elapsedSince(nowMs, lastSpeedRxMs_) <= kSpeedStaleMs);
+    if (canSpeedFresh) {
+      snap.displaySpeedKmh = canSpeedKmh_;
+    } else if (gpsSpeedFresh) {
+      snap.displaySpeedKmh = static_cast<int16_t>(currentSpeed_);
+    } else {
+      snap.displaySpeedKmh = -1;
+    }
+
+    if (vmActive) {
+      const uint8_t validLim =
+          (postedLimit_ >= 5u && postedLimit_ <= 200u) ? postedLimit_ : 0u;
+      snap.postedSpeedLimit = validLim;
+      snap.overspeed = (validLim != 0u) && (canOverActive_ ? canOverspeed_ : hudOverspeed_);
+      snap.stickySign1 = h50StickySign1_;
+      snap.stickySign2 = h50StickySign2_;
+
+      if (nextLimit_ >= 5u && nextLimit_ <= 200u && nextLimit_ != validLim) {
+        snap.upcomingSpeedLimit = nextLimit_;
+        snap.upcomingSpeedDistM = nextDist_;
+      }
+
+      // Filter camera alerts (0x20..0x23) when disabled and promote slot 2 into slot 1.
+      const uint8_t rawS[2] = {upcomingSignCode_, upcomingSign2Code_};
+      const uint16_t rawD[2] = {upcomingSignDist_, upcomingSign2Dist_};
+      uint8_t outS[2] = {vmhud::kSignNone, vmhud::kSignNone};
+      uint16_t outD[2] = {0u, 0u};
+      size_t outN = 0;
+      for (size_t i = 0; i < 2u; ++i) {
+        if (rawS[i] == vmhud::kSignNone) continue;
+        if (!cameraAlertsEnabled_ && isCameraSignCode(rawS[i])) continue;
+        if (outN > 0 && rawS[i] == outS[0]) continue;
+        outS[outN] = rawS[i];
+        outD[outN] = rawD[i];
+        ++outN;
+      }
+      snap.upcomingSign1 = outS[0];
+      snap.upcomingSign1DistM = outD[0];
+      snap.upcomingSign2 = outS[1];
+      snap.upcomingSign2DistM = outD[1];
+
+      if (navGuiding_ && navIcon_ != 0u) {
+        snap.navActive = true;
+        snap.navIcon = navIcon_;
+        snap.navDistM = navDist_;
+        snprintf(snap.navRoad, sizeof(snap.navRoad), "%s", navRoad_);
+      }
+
+      if (laneActive_) {
+        uint8_t n = 0;
+        for (uint8_t i = 0; i < 8u; ++i) {
+          if (lastEmitLane_[i] != 0u) {
+            snap.lanes[n++] = lastEmitLane_[i];
+          }
+        }
+        snap.laneCount = n;
+        snap.laneActive = (n > 0u);
+      }
+    }
+
+    if (!osdSnapInit_ || snap != lastOsdSnap_) {
+      lastOsdSnap_ = snap;
+      osdSnapInit_ = true;
+      if (++osdSeq_ == 0u) osdSeq_ = 1u;
+    }
+    if (outSeq) *outSeq = osdSeq_;
+    return lastOsdSnap_;
   }
 
   void tick(uint64_t nowMs) {
@@ -422,7 +586,7 @@ class VmhudEngine {
 
     // 7. CarPlay Helper FFF9 telemetry
     refreshCphCharacteristic(nowMs);
-    if (subCph_) {
+    if (liveActivityEnabled_ && subCph_) {
       if (cphForceNotify_ || vmhud::isCphSemanticChange(lastCphNotified_, lastCphBuilt_)) {
         if (gatt_.notifyCphTelemetry(lastCphWire_, lastCphWireLen_)) {
           lastCphNotified_ = lastCphBuilt_;
@@ -433,7 +597,7 @@ class VmhudEngine {
 
     // 8. Optional FFF8 wakeup beacon (attempts once per connect if supported)
     const bool wakeSettled = vmActive && (elapsedSince(nowMs, hudInfoOkMs_) >= kWakePostReadyDelayMs);
-    const bool shouldWake = wakeSettled && !subCph_;
+    const bool shouldWake = liveActivityEnabled_ && wakeSettled && !subCph_;
     if (shouldWake && !wakeBeaconRequested_) {
       wakeBeaconRequested_ = true;
       if (cb_.startWakeBeacon) {
@@ -530,7 +694,7 @@ class VmhudEngine {
         considerDeadline(refMs + kH50SubReadyFallbackMs);
       }
     }
-    if (vietmapActive() && !subCph_ && !wakeBeaconRequested_) {
+    if (liveActivityEnabled_ && vietmapActive() && !subCph_ && !wakeBeaconRequested_) {
       considerDeadline(hudInfoOkMs_ + kWakePostReadyDelayMs);
     }
     if (vmUnsubWatchdogActive_) {
@@ -1262,6 +1426,8 @@ class VmhudEngine {
   bool subCphLog_ = false;
   bool cphForceNotify_ = false;
   bool debugEnabled_ = false;
+  bool liveActivityEnabled_ = true;
+  bool cameraAlertsEnabled_ = false;
   bool wakeBeaconRequested_ = false;
 
   bool vmUnsubWatchdogActive_ = false;
@@ -1320,6 +1486,12 @@ class VmhudEngine {
   uint8_t overTol_ = 0;
   bool canOverActive_ = false;
   bool canOverspeed_ = false;
+  int16_t canSpeedKmh_ = -1;
+  uint64_t lastCanSpeedMs_ = 0;
+
+  OsdSnapshot lastOsdSnap_{};
+  bool osdSnapInit_ = false;
+  uint32_t osdSeq_ = 1u;
 
   uint32_t nextAlertId_ = 1;
   uint8_t latchedNextLimit_ = 0;

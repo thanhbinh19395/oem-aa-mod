@@ -216,6 +216,17 @@ echo "--- Restoring systemApp.js Disclaimer timeout ---"
 SYSAPP="/jci/gui/apps/system/js/systemApp.js"
 if [ -f "$SYSAPP" ]; then
   if ! restore_orig "$SYSAPP"; then
+    if grep -q '/\* VMHUD_OSD_BEGIN \*/' "$SYSAPP" 2>/dev/null; then
+      awk '
+        $0 == "/* VMHUD_OSD_BEGIN */" { if (blk || ++seen > 1) bad = 1; blk = 1; next }
+        $0 == "/* VMHUD_OSD_END */"   { if (!blk) bad = 1; blk = 0; next }
+        !blk { print }
+        END { if (bad || blk) exit 1 }
+      ' "$SYSAPP" > /tmp/oaam.sysapp.clean &&
+        safe_replace /tmp/oaam.sysapp.clean "$SYSAPP" &&
+        echo "  stripped VMHUD_OSD block from ${SYSAPP}"
+      rm -f /tmp/oaam.sysapp.clean
+    fi
     if grep -q "this\._disclaimerTime\.remaining = 100;" "$SYSAPP" 2>/dev/null; then
       sed 's/this\._disclaimerTime\.remaining = 100;/this._disclaimerTime.remaining = 3500;/g' "$SYSAPP" > /tmp/oaam.sysapp
       if safe_replace /tmp/oaam.sysapp "$SYSAPP"; then
@@ -243,7 +254,7 @@ fi
 # ---------------------------------------------------------------------------
 echo "--- Removing mod files and daemons ---"
 killall -9 splim_seriald splim_udpd vmhud_bled 2>/dev/null
-rm -rf /data_persist/oem-aa-mod /data_persist/vmhud-ble
+rm -rf /data_persist/oem-aa-mod /data_persist/vmhud-ble /data_persist/vmhud-osd
 rm -f /jci/scripts/vmhud-ble-before-bds.sh /jci/scripts/vmhud-ble-start.sh
 rm -f /data_persist/splim* /data_persist/splim_seriald_start.sh /data_persist/splim_udpd_start.sh
 rm -f /tmp/hud-up-lock /tmp/vmhud_bled.lock /tmp/splim_seriald.lock /tmp/splim* /tmp/vmnav* /tmp/vmnextsplim* /tmp/vmhud_debug*
