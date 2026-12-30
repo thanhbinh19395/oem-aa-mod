@@ -609,6 +609,12 @@ class HciLeTransport {
     // One-time non-fatal multi-role capability probe for Phase 2 on-CMU TPMS.
     if (!leStatesProbed_) {
       leStatesProbed_ = true;
+      if (rspLen >= 8u) {
+        const uint64_t leFeat = decodeLeSupportedStatesU64(rsp);
+        logf(0, "LE_Features=0x%016llx", static_cast<unsigned long long>(leFeat));
+        fprintf(stderr, "[VMHUD-BLE] LE_Features=0x%016llx\n",
+                static_cast<unsigned long long>(leFeat));
+      }
       uint8_t stStatus = 0xFF;
       uint8_t stRsp[64] = {0};
       size_t stRspLen = 0;
@@ -621,6 +627,8 @@ class HciLeTransport {
       } else {
         logf(0, "HCI_LE_Read_Supported_States unavailable status=0x%02x len=%zu",
              stStatus, stRspLen);
+        fprintf(stderr, "[VMHUD-BLE] HCI_LE_Read_Supported_States unavailable status=0x%02x len=%zu\n",
+                static_cast<unsigned>(stStatus), stRspLen);
       }
     }
 

@@ -208,6 +208,16 @@ for f in vmhud_muxd vmhud_bled tpmsbt vmhud_ble_before_bds.sh vmhud_ble_early.sh
   fi
 done
 
+if [ -f "$SCRIPT_DIR/vmhud-osd/vmhud_osd.js" ] && [ -d "$SCRIPT_DIR/vmhud-osd/icons" ]; then
+  mkdir -p "$TARGET_MOUNT/vmhud-osd/icons"
+  cp -f "$SCRIPT_DIR/vmhud-osd/vmhud_osd.js" "$TARGET_MOUNT/vmhud-osd/" 2>/dev/null || true
+  cp -f "$SCRIPT_DIR/vmhud-osd/icons/"*.png "$TARGET_MOUNT/vmhud-osd/icons/" 2>/dev/null || true
+elif [ -f "$REPO_ROOT/mazda/tools/vmhud_osd/vmhud_osd.js" ] && [ -d "$REPO_ROOT/mazda/tools/vmhud_osd/icons" ]; then
+  mkdir -p "$TARGET_MOUNT/vmhud-osd/icons"
+  cp -f "$REPO_ROOT/mazda/tools/vmhud_osd/vmhud_osd.js" "$TARGET_MOUNT/vmhud-osd/" 2>/dev/null || true
+  cp -f "$REPO_ROOT/mazda/tools/vmhud_osd/icons/"*.png "$TARGET_MOUNT/vmhud-osd/icons/" 2>/dev/null || true
+fi
+
 # -----------------------------------------------------------------------------
 # 3. Tạo 2 file .up khai thác lỗ hổng CVE-2024-8359
 # -----------------------------------------------------------------------------

@@ -1057,6 +1057,7 @@
     proto._buildApplicationsDataList = function () {
         var list = origBuildList.apply(this, arguments);
         if (!list || !list.items || !list.items.push) { return list; }
+        if (this._currentContext && this._currentContext.ctxtId !== 'Applications') { return list; }
         var i;
         for (i = 0; i < list.items.length; ++i) {
             if (list.items[i].appData && list.items[i].appData.appName === APP_NAME) {
