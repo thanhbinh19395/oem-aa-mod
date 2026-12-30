@@ -569,7 +569,7 @@ void persistOverTolLocal(DaemonCtx *d, uint8_t tol) {
 void cbSetDebugMode(void *ctx, int enabled) {
   applyDebugModeLocal(enabled);
   auto *d = static_cast<DaemonCtx *>(ctx);
-  if (d && d->osd) {
+  if (d && d->osd && d->osd->isRunning()) {
     vmhud_ble::OsdPrefs p = d->osd->prefs();
     const uint8_t want = enabled ? 1u : 0u;
     if (p.debug != want) {
@@ -585,7 +585,7 @@ void cbSetOverTol(void *ctx, uint8_t tol) {
   const uint8_t clamped = (tol <= 20u) ? tol : 20u;
   auto *d = static_cast<DaemonCtx *>(ctx);
   persistOverTolLocal(d, clamped);
-  if (d && d->osd) {
+  if (d && d->osd && d->osd->isRunning()) {
     vmhud_ble::OsdPrefs p = d->osd->prefs();
     if (p.overTol != clamped) {
       p.overTol = clamped;
@@ -794,6 +794,7 @@ int main(int argc, char **argv) {
 
   if (osdPrefs.debug != 0u) {
     applyDebugModeLocal(1);
+    notifyHudEvent('D');
   } else {
     unlink(kDebugFlagPath);
     unlink(kDebugFlagTmp);
@@ -939,9 +940,9 @@ int main(int argc, char **argv) {
       extraPfds[extraCount].revents = 0;
       ++extraCount;
     }
-    const size_t httpStart = extraCount;
-    const size_t httpCount = osdServer.fillPollFds(extraPfds + httpStart, 8u - httpStart);
-    extraCount += httpCount;
+    const size_t osdStart = extraCount;
+    const size_t osdCount = osdServer.fillPollFds(extraPfds + osdStart, 8u - osdStart);
+    extraCount += osdCount;
 
     if (!hci.pollMulti(extraPfds, static_cast<nfds_t>(extraCount), pollMs)) {
       bledLogf(1, "LE transport lost on %s", ttyLePath);
@@ -951,11 +952,14 @@ int main(int argc, char **argv) {
       drainCanSocket(engine);
     }
     const uint64_t nowMs = vmhud_ble::monotonicMs();
+    if (osdServer.isRunning()) {
+      osdServer.processPollIo(extraPfds + osdStart, osdCount, nowMs);
+    }
     engine.tick(nowMs);
     if (osdServer.isRunning()) {
       uint32_t snapSeq = 0;
       const vmhud_ble::OsdSnapshot &snap = engine.osdSnapshot(nowMs, &snapSeq);
-      osdServer.handlePollEvents(extraPfds + httpStart, httpCount, snap, snapSeq, nowMs);
+      osdServer.pushAndFlush(snap, snapSeq);
     }
 
     if (hci.isSeqpacketMode()) {

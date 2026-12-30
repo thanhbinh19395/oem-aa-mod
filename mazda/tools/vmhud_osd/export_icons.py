@@ -29,7 +29,7 @@ OUT_DIR = SCRIPT_DIR / "icons"
 DEFAULT_ASSETS_DIR = Path(
     os.environ.get(
         "CPH_ASSETS_DIR",
-        "/Users/binhho/Projects/carplay-helper-ios/Shared/TrafficSignAssets.xcassets",
+        str(SCRIPT_DIR.parents[3] / "carplay-helper-ios" / "Shared" / "TrafficSignAssets.xcassets"),
     )
 )
 

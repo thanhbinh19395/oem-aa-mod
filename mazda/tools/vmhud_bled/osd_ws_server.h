@@ -322,7 +322,7 @@ inline bool computeWsAcceptKey(const char *clientKey, char out[32]) {
 class OsdWsServer {
  public:
   static constexpr size_t   kMaxClients      = 4u;
-  static constexpr size_t   kRxCap           = 1024u;
+  static constexpr size_t   kRxCap           = 2048u;
   static constexpr size_t   kTxCap           = 2048u;
   static constexpr uint64_t kHandshakeIdleMs = 2000ull;
 
@@ -445,14 +445,12 @@ class OsdWsServer {
     return n;
   }
 
-  void handlePollEvents(const struct pollfd *pfds,
-                        size_t count,
-                        const OsdSnapshot &snap,
-                        uint32_t snapSeq,
-                        uint64_t nowMs) {
+  void processPollIo(const struct pollfd *pfds,
+                     size_t count,
+                     uint64_t nowMs) {
     if (listenFd_ < 0) return;
 
-    // 1. Service existing clients (read / flush / handshake timeout).
+    // 1. Service existing clients (read / handshake timeout).
     for (size_t i = 0; i < kMaxClients; ++i) {
       if (clients_[i].fd < 0) continue;
       bool matched = false;
@@ -469,7 +467,7 @@ class OsdWsServer {
         continue;
       }
       if (matched && (revents & POLLIN)) {
-        handleClientRead(i, snap, snapSeq, nowMs);
+        handleClientRead(i, nowMs);
       }
       if (clients_[i].fd >= 0 && !clients_[i].wsOpen && !clients_[i].closeAfterTx &&
           elapsed(nowMs, clients_[i].lastActiveMs) >= kHandshakeIdleMs) {
@@ -485,6 +483,10 @@ class OsdWsServer {
         break;
       }
     }
+  }
+
+  void pushAndFlush(const OsdSnapshot &snap, uint32_t snapSeq) {
+    if (listenFd_ < 0) return;
 
     // 3. Push latest state to any upgraded client whose lastSentSeq differs.
     const uint32_t cseq = combinedSeq(snapSeq);
@@ -510,6 +512,15 @@ class OsdWsServer {
         flushClientTx(i);
       }
     }
+  }
+
+  void handlePollEvents(const struct pollfd *pfds,
+                        size_t count,
+                        const OsdSnapshot &snap,
+                        uint32_t snapSeq,
+                        uint64_t nowMs) {
+    processPollIo(pfds, count, nowMs);
+    pushAndFlush(snap, snapSeq);
   }
 
  private:
@@ -784,16 +795,34 @@ class OsdWsServer {
     prefs_.overTol = static_cast<uint8_t>(vTol);
     prefs_.debug = static_cast<uint8_t>(vDbg);
     prefs_.rev = vRev;
-    ++prefsSeq_;
-    if (prefsSeq_ == 0u) prefsSeq_ = 1u;
 
     if (prefsPath_[0] != '\0' && !saveOsdPrefs(prefsPath_, prefs_)) {
       prefs_ = prev;
       return;
     }
+    ++prefsSeq_;
+    if (prefsSeq_ == 0u) prefsSeq_ = 1u;
     if (onChanged_) {
       onChanged_(cbCtx_, prev, prefs_);
     }
+  }
+
+  static bool containsAsciiCaseInsensitive(const char *haystack, const char *needle) {
+    if (!haystack || !needle || !needle[0]) return false;
+    const size_t nlen = strlen(needle);
+    for (size_t i = 0; haystack[i] != '\0'; ++i) {
+      size_t k = 0;
+      while (k < nlen && haystack[i + k] != '\0') {
+        unsigned char a = static_cast<unsigned char>(haystack[i + k]);
+        unsigned char b = static_cast<unsigned char>(needle[k]);
+        if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = static_cast<unsigned char>(b + ('a' - 'A'));
+        if (a != b) break;
+        ++k;
+      }
+      if (k == nlen) return true;
+    }
+    return false;
   }
 
   void processHandshake(size_t i) {
@@ -823,14 +852,19 @@ class OsdWsServer {
       return;
     }
 
-    // Parse Sec-WebSocket-Key header case-insensitively.
+    // Parse Upgrade and Sec-WebSocket-Key headers case-insensitively.
+    bool hasUpgradeWs = false;
     char clientKey[96];
     clientKey[0] = '\0';
     char *p = firstEnd + 2;
     while (p && *p) {
       char *nl = strstr(p, "\r\n");
       if (nl) *nl = '\0';
-      if (strncasecmp(p, "Sec-WebSocket-Key:", 18) == 0) {
+      if (strncasecmp(p, "Upgrade:", 8) == 0) {
+        if (containsAsciiCaseInsensitive(p + 8, "websocket")) {
+          hasUpgradeWs = true;
+        }
+      } else if (strncasecmp(p, "Sec-WebSocket-Key:", 18) == 0) {
         const char *val = p + 18;
         while (*val == ' ' || *val == '\t') ++val;
         snprintf(clientKey, sizeof(clientKey), "%s", val);
@@ -838,13 +872,12 @@ class OsdWsServer {
         while (vl > 0 && (clientKey[vl - 1] == ' ' || clientKey[vl - 1] == '\t')) {
           clientKey[--vl] = '\0';
         }
-        break;
       }
       p = nl ? (nl + 2) : nullptr;
     }
 
     char acceptKey[32];
-    if (!computeWsAcceptKey(clientKey, acceptKey)) {
+    if (!hasUpgradeWs || !computeWsAcceptKey(clientKey, acceptKey)) {
       enqueueHttpError(i, "400 Bad Request");
       return;
     }
@@ -880,6 +913,13 @@ class OsdWsServer {
       uint64_t plen = b1 & 0x7Fu;
       size_t off = 2u;
 
+      if ((b0 & 0x80u) == 0u || (b0 & 0x70u) != 0u) {
+        // RFC 6455: require unfragmented frames (FIN=1) and zero RSV bits.
+        (void)enqueueWsFrame(i, 0x8u, nullptr, 0u);
+        c.closeAfterTx = true;
+        return;
+      }
+
       if (!masked) {
         // RFC 6455 requires all client -> server frames to be masked.
         (void)enqueueWsFrame(i, 0x8u, nullptr, 0u);
@@ -893,6 +933,12 @@ class OsdWsServer {
         off += 2u;
       } else if (plen == 127u) {
         // Reject oversized frames (> kRxCap).
+        (void)enqueueWsFrame(i, 0x8u, nullptr, 0u);
+        c.closeAfterTx = true;
+        return;
+      }
+      if (opcode >= 0x8u && plen > 125u) {
+        // RFC 6455 §5.5: control frames must have payload <= 125 bytes.
         (void)enqueueWsFrame(i, 0x8u, nullptr, 0u);
         c.closeAfterTx = true;
         return;
@@ -933,7 +979,7 @@ class OsdWsServer {
     }
   }
 
-  void handleClientRead(size_t i, const OsdSnapshot &, uint32_t, uint64_t nowMs) {
+  void handleClientRead(size_t i, uint64_t nowMs) {
     Client &c = clients_[i];
     c.lastActiveMs = nowMs;
     if (c.rxLen + 1u >= kRxCap) {

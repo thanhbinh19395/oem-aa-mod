@@ -163,7 +163,8 @@
         switch (c) {
         case 1: return 'lane_straight';
         case 2: case 3: case 4: return 'lane_right';
-        case 5: case 6: case 7: return 'lane_left';
+        case 5: case 6: return 'lane_left';
+        case 7: return 'lane_uleft';
         case 8: case 11: case 14: case 17: return 'lane_straight_right_hl_straight';
         case 9: case 12: case 15: case 18: return 'lane_straight_left_hl_straight';
         case 10: case 13: return 'lane_straight_left_right_hl_straight';
@@ -171,18 +172,22 @@
         case 23: case 30: case 43: return 'lane_straight_right_hl_straight';
         case 24: case 31: case 37: case 38: case 44: return 'lane_straight_right_hl_right';
         case 25: case 32: case 45: return 'lane_straight_left_hl_straight';
-        case 26: case 33: case 39: case 40: case 46: return 'lane_straight_left_hl_left';
+        case 26: case 33: case 46: return 'lane_straight_left_hl_left';
         case 27: case 34: return 'lane_straight_left_right_hl_straight';
         case 28: case 35: case 41: return 'lane_straight_left_right_hl_left';
         case 29: case 36: case 42: return 'lane_straight_left_right_hl_right';
+        case 39: return 'lane_left_uleft_hl_left';
+        case 40: return 'lane_left_uleft_hl_uleft';
         case 47: return 'lane_left_right_hl_left';
         case 48: return 'lane_left_right_hl_right';
         case 49: return 'lane_straight_dim';
         case 50: case 51: case 52: return 'lane_right_dim';
-        case 53: case 54: case 55: return 'lane_left_dim';
+        case 53: case 54: return 'lane_left_dim';
+        case 55: return 'lane_uleft_dim';
         case 56: case 59: case 62: case 65: return 'lane_straight_right_dim';
-        case 57: case 60: case 63: case 66: return 'lane_straight_left_dim';
+        case 57: case 60: case 66: return 'lane_straight_left_dim';
         case 58: case 61: return 'lane_straight_left_right_dim';
+        case 63: return 'lane_left_uleft_dim';
         case 64: case 67: return 'lane_left_right_dim';
         default: return 'lane_straight';
         }
@@ -291,20 +296,19 @@
             '.vmo-ucell{display:table-cell;vertical-align:middle}',
             '.vmo-unav img{width:34px;height:34px;vertical-align:middle}',
             '.vmo-unav span{font-size:18px;font-weight:bold;color:#fff;vertical-align:middle;margin-left:4px}',
-            '.vmo-upad{margin-right:6px}',
             '.vmo-ml6{margin-left:6px}',
             '.vmo-mr6{margin-right:6px}',
             '.vmo-mt6{margin-top:6px}',
             '.vmo-blk{display:block;margin:0 auto}',
-            '#vmhud-done{position:absolute;left:320px;bottom:14px;width:160px;height:40px;z-index:99990;background:#1e6e5c;color:#fff;border:2px solid #86e0c9;border-radius:10px;font:bold 18px/36px Arial,sans-serif;text-align:center;cursor:pointer;display:none}',
+            '#vmhud-done{position:absolute;left:320px;bottom:14px;width:160px;height:40px;box-sizing:border-box;z-index:99990;background:#1e6e5c;color:#fff;border:2px solid #86e0c9;border-radius:10px;font:bold 18px/36px Arial,sans-serif;text-align:center;cursor:pointer;display:none}',
             '#vmhud-panel{position:absolute;top:64px;left:0;width:800px;height:416px;z-index:99988;box-sizing:border-box;padding:14px 24px;background:#13202b;color:#edf4f8;font:16px Arial,sans-serif;pointer-events:auto;display:none}',
             '#vmhud-panel h2{margin:0 0 12px;font:bold 24px Arial,sans-serif;color:#fff;display:inline-block}',
             '.vmp-hdr{position:relative;margin-bottom:8px}',
             '.vmp-hdr-btns{position:absolute;right:0;top:0}',
-            '.vmp-btn{background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:8px;font:bold 15px Arial,sans-serif;padding:6px 12px;margin-left:6px;cursor:pointer}',
+            '.vmp-btn{box-sizing:border-box;background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:8px;font:bold 15px Arial,sans-serif;padding:6px 12px;margin-left:6px;cursor:pointer}',
             '.vmp-lbl{font:bold 15px Arial,sans-serif;color:#9fc0d6;margin:8px 0 5px}',
             '.vmp-row{white-space:nowrap;margin-bottom:6px}',
-            '.vmp-opt{background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:8px;font:bold 15px Arial,sans-serif;height:40px;min-width:68px;padding:0 10px;margin-right:8px;cursor:pointer;vertical-align:middle}',
+            '.vmp-opt{box-sizing:border-box;background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:8px;font:bold 15px Arial,sans-serif;height:40px;min-width:68px;padding:0 10px;margin-right:8px;cursor:pointer;vertical-align:middle}',
             '.vmp-mode{width:116px}',
             '.vmp-op{width:68px;min-width:0;padding:0}',
             '.vmp-tol{width:54px;min-width:0;padding:0}',
@@ -509,17 +513,27 @@
 
     function updateBubble() {
         var isCam = isCameraCtx(currentApp()) || isCameraCtx(currentCtx());
+        if (isCam && panelOpen) {
+            closePanel();
+            return;
+        }
+        var effMode = (previewMode && prefs.m === 0) ? 1 : prefs.m;
         var active = false;
         var st = liveState;
 
         if (previewMode) {
-            active = prefs.m > 0;
+            active = true;
             st = PREVIEW_STATE;
-        } else if (prefs.m > 0 && !isCam && ready && liveState.c) {
-            active = (liveState.lim >= 5 && liveState.lim <= 200) ||
-                liveState.st1 > 0 || liveState.st2 > 0 ||
-                liveState.u1 > 0 || liveState.u2 > 0 ||
-                (prefs.m === 5 && (liveState.nav || (liveState.ln && liveState.ln.length)));
+        } else if (effMode > 0 && !isCam && ready && liveState.c) {
+            var hasLim = liveState.lim >= 5 && liveState.lim <= 200;
+            if (effMode === 1) {
+                active = hasLim;
+            } else {
+                active = hasLim ||
+                    liveState.st1 > 0 || liveState.st2 > 0 ||
+                    collectUpcoming(liveState).length > 0 ||
+                    (effMode === 5 && (liveState.nav || (liveState.ln && liveState.ln.length)));
+            }
         }
 
         if (!active || isCam) {
@@ -531,7 +545,7 @@
 
         ensureBubble();
         var key = [
-            prefs.m, prefs.sp, prefs.cam,
+            effMode, prefs.sp, prefs.cam,
             st.lim, st.spd, st.ov,
             st.st1, st.st2, st.nlim, st.nd,
             st.u1, st.u1d, st.u2, st.u2d,
@@ -541,7 +555,7 @@
 
         if (key !== bubbleKey) {
             bubbleKey = key;
-            buildBubbleContent(st, prefs.m, !!prefs.sp);
+            buildBubbleContent(st, effMode, !!prefs.sp);
         }
         if (drawnOp !== prefs.op) {
             drawnOp = prefs.op;
@@ -695,6 +709,10 @@
     }
 
     function connectWs() {
+        if (reconnectTimer) {
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+        }
         if (ws || typeof WebSocket !== 'function') { return; }
         var tok = getToken();
         if (!tok) { return; }
@@ -923,7 +941,6 @@
 
     function startPreview() {
         previewMode = true;
-        if (prefs.m === 0) { prefs.m = 1; }
         panelEl.style.display = 'none';
         doneBarEl.style.display = 'block';
         updateBubble();

@@ -189,11 +189,24 @@ patch_disclaimer() {
 strip_vmhud_osd_block() {
   src="$1"; dst="$2"
   awk '
-    $0 == "/* VMHUD_OSD_BEGIN */" { if (blk || ++seen > 1) bad = 1; blk = 1; next }
-    $0 == "/* VMHUD_OSD_END */"   { if (!blk) bad = 1; blk = 0; next }
+    { line = $0; sub(/\r$/, "", line) }
+    line == "/* VMHUD_OSD_BEGIN */" { if (blk || ++seen > 1) bad = 1; blk = 1; next }
+    line == "/* VMHUD_OSD_END */"   { if (!blk) bad = 1; blk = 0; next }
     !blk { print }
     END { if (bad || blk) exit 1 }
   ' "$src" > "$dst"
+}
+
+unpatch_vmhud_osd() {
+  SYSAPP="/jci/gui/apps/system/js/systemApp.js"
+  [ -f "$SYSAPP" ] || return 0
+  if grep -q '/\* VMHUD_OSD_BEGIN \*/' "$SYSAPP" 2>/dev/null; then
+    if strip_vmhud_osd_block "$SYSAPP" /tmp/oaam.sysapp.clean &&
+       safe_replace /tmp/oaam.sysapp.clean "$SYSAPP"; then
+      echo "  stripped VMHUD_OSD block from ${SYSAPP}"
+    fi
+    rm -f /tmp/oaam.sysapp.clean
+  fi
 }
 
 patch_vmhud_osd() {
@@ -268,7 +281,7 @@ EOF
     return 0
   fi
   anchor=$(awk '/^framework\.registerAppLoaded\("system"/ { n++; line = NR } END { if (n == 1) print line }' /tmp/oaam.sysapp.clean)
-  if [ -z "$anchor" ]; then
+  if [ -z "$anchor" ] || [ "$anchor" -le 1 ]; then
     echo "WARNING: registerAppLoaded anchor not found in ${SYSAPP}, skipping overlay patch"
     rm -f /tmp/oaam.sysapp.clean
     return 0
@@ -294,13 +307,7 @@ restore_disclaimer() {
   SYSAPP="/jci/gui/apps/system/js/systemApp.js"
   [ -f "$SYSAPP" ] || return 0
   if ! restore_orig "$SYSAPP"; then
-    if grep -q '/\* VMHUD_OSD_BEGIN \*/' "$SYSAPP" 2>/dev/null; then
-      if strip_vmhud_osd_block "$SYSAPP" /tmp/oaam.sysapp.clean &&
-         safe_replace /tmp/oaam.sysapp.clean "$SYSAPP"; then
-        echo "  stripped VMHUD_OSD block from ${SYSAPP}"
-      fi
-      rm -f /tmp/oaam.sysapp.clean
-    fi
+    unpatch_vmhud_osd
     if grep -q "this\._disclaimerTime\.remaining = 100;" "$SYSAPP"; then
       sed 's/this\._disclaimerTime\.remaining = 100;/this._disclaimerTime.remaining = 3500;/g' "$SYSAPP" > /tmp/oaam.sysapp
       if safe_replace /tmp/oaam.sysapp "$SYSAPP"; then
@@ -1199,6 +1206,8 @@ then
     patch_disclaimer
     if [ "$BRIDGE_MODE" = "cmu" ]; then
       patch_vmhud_osd
+    else
+      unpatch_vmhud_osd
     fi
     echo "--- optimizing CMU startup services ---"
     for conf in /jci/sm/sm.conf /jci/sm/sm_WCP.conf; do

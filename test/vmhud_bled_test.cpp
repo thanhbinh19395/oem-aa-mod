@@ -1750,6 +1750,159 @@ void testOsdWsServerLoopback() {
   printf("  [PASS] testOsdWsServerLoopback\n");
 }
 
+void testOsdWsServerEdgeCases() {
+  const char *prefsPath = "/tmp/test_vmhud_osd_ws_edge_prefs";
+  const char *tok = "fedcba9876543210fedcba9876543210";
+  unlink(prefsPath);
+
+  MockHarness h;
+  vmhud_ble::VmhudEngine eng(h.gatt, "/nonexistent_bridge.log", "/nonexistent_bled.log");
+  wireHarness(h, eng);
+  eng.onBleConnect(1000);
+  eng.onH50SubChange(1, 1000);
+
+  // Active speed limit + speed camera (0x20, 150m) + residential (0x12, 300m)
+  const uint8_t spPayload[5] = {60, 0, 0, 0, 0};
+  uint8_t spEnc[32];
+  size_t spLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, spPayload, sizeof(spPayload), 100u,
+      spEnc, sizeof(spEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc, spLen, 1000);
+
+  const uint8_t upPayload[10] = {
+      vmhud::kH50AlertSpeedLimitCamera, 0x00, 0x00, 0x96, 0,
+      vmhud::kH50AlertResidentialIn, 0x00, 0x01, 0x2C, 0,
+  };
+  uint8_t upEnc[32];
+  size_t upLen = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdUpcomingAlert, upPayload, sizeof(upPayload), 101u,
+      upEnc, sizeof(upEnc), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(upEnc, upLen, 1000);
+  eng.tick(1000);
+
+  vmhud_ble::OsdWsServer srv;
+  vmhud_ble::OsdPrefs initPrefs;
+  srv.configure(prefsPath, tok, initPrefs,
+                [](void *ctx, const vmhud_ble::OsdPrefs &prev, const vmhud_ble::OsdPrefs &next) {
+                  auto *e = static_cast<vmhud_ble::VmhudEngine *>(ctx);
+                  if (next.cameraAlerts != prev.cameraAlerts) {
+                    e->setCameraAlertsEnabled(next.cameraAlerts != 0u);
+                  }
+                },
+                &eng);
+  assert(srv.start("127.0.0.1", 0));
+
+  auto pumpTwoPhase = [&](int cfd, std::string &rxBuf, int iters = 15, uint64_t nowMs = 1000) {
+    for (int iter = 0; iter < iters; ++iter) {
+      struct pollfd pfds[8];
+      size_t n = srv.fillPollFds(pfds, 8);
+      assert(n < 8);
+      pfds[n].fd = cfd;
+      pfds[n].events = POLLIN;
+      pfds[n].revents = 0;
+      int pr = poll(pfds, static_cast<nfds_t>(n + 1), 10);
+      const uint64_t t = nowMs + static_cast<uint64_t>(iter);
+      srv.processPollIo(pfds, n, t);
+      eng.tick(t);
+      uint32_t seq = 0;
+      const vmhud_ble::OsdSnapshot &snap = eng.osdSnapshot(t, &seq);
+      srv.pushAndFlush(snap, seq);
+      if (pr > 0 && (pfds[n].revents & (POLLIN | POLLHUP))) {
+        char buf[1024];
+        ssize_t rn = recv(cfd, buf, sizeof(buf), MSG_DONTWAIT);
+        if (rn > 0) {
+          rxBuf.append(buf, static_cast<size_t>(rn));
+        } else if (rn == 0) {
+          break;
+        }
+      }
+    }
+  };
+
+  // 1. Missing Upgrade: websocket header -> 400 Bad Request
+  {
+    int fd = tcpConnectLoopback(srv.boundPort());
+    std::string req =
+        std::string("GET /ws/") + tok + " HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    assert(send(fd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+    std::string rx;
+    pumpTwoPhase(fd, rx);
+    assert(rx.find("400 Bad Request") != std::string::npos);
+    close(fd);
+  }
+
+  // 2. Split HTTP upgrade handshake across two send() calls + initial state
+  int cfd = tcpConnectLoopback(srv.boundPort());
+  std::string hsPart1 =
+      std::string("GET /ws/") + tok + " HTTP/1.1\r\nHost: 127.0.0.1\r\nUp";
+  std::string hsPart2 =
+      "grade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  assert(send(cfd, hsPart1.data(), hsPart1.size(), 0) == static_cast<ssize_t>(hsPart1.size()));
+  std::string rx;
+  pumpTwoPhase(cfd, rx, 5);
+  assert(rx.empty());
+  assert(send(cfd, hsPart2.data(), hsPart2.size(), 0) == static_cast<ssize_t>(hsPart2.size()));
+  pumpTwoPhase(cfd, rx);
+
+  size_t hdrEnd = rx.find("\r\n\r\n");
+  assert(hdrEnd != std::string::npos);
+  assert(rx.substr(0, hdrEnd).find("101 Switching Protocols") != std::string::npos);
+  rx.erase(0, hdrEnd + 4u);
+
+  uint8_t op = 0;
+  std::string payload;
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(op == 0x1u);
+  assert(payload.find("\"cam\":0") != std::string::npos);
+  assert(payload.find("\"u1\":18") != std::string::npos);  // residential promoted while cam=0
+  assert(payload.find("\"u2\":0") != std::string::npos);
+
+  // 3. Two-phase atomic toggle: cam=0 -> cam=1 pushes BOTH cam:1 AND u1:32, u2:18 in one frame
+  const char *enableCam = "save/1/610/24/100/1/1/0/0/0/1";
+  wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(enableCam), strlen(enableCam));
+  pumpTwoPhase(cfd, rx, 5);
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(op == 0x1u);
+  assert(payload.find("\"cam\":1") != std::string::npos);
+  assert(payload.find("\"u1\":32") != std::string::npos);  // 0x20 speed camera
+  assert(payload.find("\"u2\":18") != std::string::npos);  // 0x12 residential
+
+  // 4. Unmasked client frame -> server sends Close (0x8)
+  const uint8_t unmasked[4] = {0x81, 0x02, 'h', 'i'};
+  assert(send(cfd, unmasked, sizeof(unmasked), 0) == static_cast<ssize_t>(sizeof(unmasked)));
+  pumpTwoPhase(cfd, rx, 5);
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(op == 0x8u);
+  close(cfd);
+
+  // 5. Fragmented (FIN=0) client frame -> server sends Close (0x8)
+  {
+    int ffd = tcpConnectLoopback(srv.boundPort());
+    std::string req = hsPart1 + hsPart2;
+    assert(send(ffd, req.data(), req.size(), 0) == static_cast<ssize_t>(req.size()));
+    std::string frx;
+    pumpTwoPhase(ffd, frx);
+    size_t fe = frx.find("\r\n\r\n");
+    assert(fe != std::string::npos);
+    frx.erase(0, fe + 4u);
+    assert(wsPopServerFrame(frx, op, payload));  // consume initial state
+
+    const uint8_t frag[8] = {0x01, 0x82, 0x11, 0x22, 0x33, 0x44, 'h' ^ 0x11, 'i' ^ 0x22};
+    assert(send(ffd, frag, sizeof(frag), 0) == static_cast<ssize_t>(sizeof(frag)));
+    pumpTwoPhase(ffd, frx, 5);
+    assert(wsPopServerFrame(frx, op, payload));
+    assert(op == 0x8u);
+    close(ffd);
+  }
+
+  srv.stop();
+  unlink(prefsPath);
+  printf("  [PASS] testOsdWsServerEdgeCases\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1776,6 +1929,7 @@ int main() {
   testLeSupportedStatesSummary();
   testSha1AndWsAcceptKey();
   testOsdWsServerLoopback();
+  testOsdWsServerEdgeCases();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

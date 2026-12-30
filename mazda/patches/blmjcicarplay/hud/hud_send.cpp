@@ -1314,8 +1314,10 @@ void *sender_main(void *)
             const int8_t over_state = splim_ok ? (can_over ? 1 : 0) : -1;
             const int16_t spd_s16 = static_cast<int16_t>(can_kmh);
             const bool over_tx_changed = (over_state != last_sent_can_over);
-            const bool spd_tx_due = (spd_s16 != last_sent_can_kmh) &&
-                                    ((now_ms - last_can_tx_ms) >= 200LL);
+            const bool spd_keepalive = (now_ms - last_can_tx_ms) >= 2000LL;
+            const bool spd_tx_due =
+                ((spd_s16 != last_sent_can_kmh) && ((now_ms - last_can_tx_ms) >= 200LL)) ||
+                spd_keepalive;
             if ((over_tx_changed || spd_tx_due) && send_can_telemetry(over_state, spd_s16)) {
                 last_sent_can_over = over_state;
                 last_sent_can_kmh = spd_s16;

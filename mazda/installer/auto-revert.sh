@@ -218,8 +218,9 @@ if [ -f "$SYSAPP" ]; then
   if ! restore_orig "$SYSAPP"; then
     if grep -q '/\* VMHUD_OSD_BEGIN \*/' "$SYSAPP" 2>/dev/null; then
       awk '
-        $0 == "/* VMHUD_OSD_BEGIN */" { if (blk || ++seen > 1) bad = 1; blk = 1; next }
-        $0 == "/* VMHUD_OSD_END */"   { if (!blk) bad = 1; blk = 0; next }
+        { line = $0; sub(/\r$/, "", line) }
+        line == "/* VMHUD_OSD_BEGIN */" { if (blk || ++seen > 1) bad = 1; blk = 1; next }
+        line == "/* VMHUD_OSD_END */"   { if (!blk) bad = 1; blk = 0; next }
         !blk { print }
         END { if (bad || blk) exit 1 }
       ' "$SYSAPP" > /tmp/oaam.sysapp.clean &&

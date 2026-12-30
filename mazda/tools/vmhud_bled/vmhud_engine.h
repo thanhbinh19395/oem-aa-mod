@@ -42,7 +42,6 @@ struct OsdSnapshot {
   uint16_t upcomingSign2DistM = 0;
   uint8_t  navIcon            = 0;
   uint32_t navDistM           = 0;
-  char     navRoad[193]       = {};
   uint8_t  laneCount          = 0;
   uint8_t  lanes[8]           = {};
 };
@@ -67,7 +66,6 @@ inline bool operator==(const OsdSnapshot &a, const OsdSnapshot &b) {
       a.laneCount          != b.laneCount) {
     return false;
   }
-  if (strcmp(a.navRoad, b.navRoad) != 0) return false;
   const uint8_t n = (a.laneCount > 8u) ? 8u : a.laneCount;
   return (n == 0u) || (memcmp(a.lanes, b.lanes, n) == 0);
 }
@@ -365,7 +363,6 @@ class VmhudEngine {
         snap.navActive = true;
         snap.navIcon = navIcon_;
         snap.navDistM = navDist_;
-        snprintf(snap.navRoad, sizeof(snap.navRoad), "%s", navRoad_);
       }
 
       if (laneActive_) {
