@@ -2075,13 +2075,22 @@ void testEsp32SerialBridge() {
     bool *over;
     int *navIcon;
     uint8_t *lanes;
-  } rec{&splim, &over, &navIcon, lanes};
+    int clearSplimCnt;
+    int clearOverCnt;
+    int clearNavCnt;
+    int clearLaneCnt;
+    int clearNextCnt;
+  } rec{&splim, &over, &navIcon, lanes, 0, 0, 0, 0, 0};
   cb.ctx = &rec;
   cb.writeSplim = [](void *c, int l) { *static_cast<HudRec *>(c)->splim = l; };
+  cb.clearSplim = [](void *c) { ++static_cast<HudRec *>(c)->clearSplimCnt; *static_cast<HudRec *>(c)->splim = 0; };
   cb.writeOver = [](void *c) { *static_cast<HudRec *>(c)->over = true; };
-  cb.clearOver = [](void *c) { *static_cast<HudRec *>(c)->over = false; };
+  cb.clearOver = [](void *c) { ++static_cast<HudRec *>(c)->clearOverCnt; *static_cast<HudRec *>(c)->over = false; };
+  cb.clearNextSplim = [](void *c) { ++static_cast<HudRec *>(c)->clearNextCnt; };
   cb.writeNav = [](void *c, int icon, uint32_t, const char *) { *static_cast<HudRec *>(c)->navIcon = icon; };
+  cb.clearNav = [](void *c) { ++static_cast<HudRec *>(c)->clearNavCnt; *static_cast<HudRec *>(c)->navIcon = 0; };
   cb.writeLane = [](void *c, const uint8_t l[8]) { memcpy(static_cast<HudRec *>(c)->lanes, l, 8); };
+  cb.clearLane = [](void *c) { ++static_cast<HudRec *>(c)->clearLaneCnt; memset(static_cast<HudRec *>(c)->lanes, 0, 8); };
   br.setCallbacks(cb);
 
   br.feedLine("SPLIM 60", 1000);
@@ -2098,19 +2107,24 @@ void testEsp32SerialBridge() {
   assert(s1.upcomingSign1 == 18 && s1.upcomingSign2 == 0);  // camera filtered out
   assert(s1.laneCount == 3);
 
-  // CAN speed overrides GPS speed
+  // CAN speed overrides GPS speed; 1-byte CAN overspeed preserves CAN speed
   br.onCanSpeed(55, 0, 1200);
   br.setCameraAlertsEnabled(true);
   auto s2 = br.osdSnapshot(1200);
   assert(s2.displaySpeedKmh == 55 && !s2.overspeed);
   assert(s2.upcomingSign1 == 32 && s2.upcomingSign2 == 18);
 
-  // TPMS telemetry + scan + swap ACK
+  br.onCanOverspeed(1, 1250);
+  auto s2b = br.osdSnapshot(1250);
+  assert(s2b.displaySpeedKmh == 55 && s2b.overspeed);
+
+  // TPMS telemetry + scan + TPMS_SCAN_END + swap ACK
   br.feedLine("TPMS 1 230 34 0 2 235 35 0 3 165 38 0 1 225 33 0 4|iCar-C33|AA:BB:CC:DD:EE:FF", 1300);
   br.feedLine("TPMS_DEV 11:22:33:44:55:66 0 -70 TPMS-Weak", 1300);
   br.feedLine("TPMS_DEV AA:BB:CC:DD:EE:FF 1 -52 iCar-C33", 1300);
   br.feedLine("TPMS_SWAP_OK 1 3", 1300);
-  auto s3 = br.osdSnapshot(1300);
+  uint32_t seqTpms1 = 0;
+  auto s3 = br.osdSnapshot(1300, &seqTpms1);
   assert(s3.tpms.esp32Connected && s3.tpms.tpmsConnected);
   assert(s3.tpms.wheels[0].bar100 == 230 && s3.tpms.wheels[2].bar100 == 165);
   assert(strcmp(s3.tpms.devName, "iCar-C33") == 0);
@@ -2118,23 +2132,55 @@ void testEsp32SerialBridge() {
   assert(strcmp(s3.tpms.scanList[0].mac, "AA:BB:CC:DD:EE:FF") == 0);  // sorted by RSSI desc
   assert(s3.tpms.swapSeq == 1 && s3.tpms.lastSwapW1 == 1 && s3.tpms.lastSwapW2 == 3);
 
-  // Command validation & formatting
+  // ageS increments within <= 90 do NOT bump snapSeq; crossing 90 -> 91 DOES
+  br.feedLine("TPMS 1 230 34 0 88 235 35 0 3 165 38 0 1 225 33 0 4|iCar-C33|AA:BB:CC:DD:EE:FF", 1310);
+  uint32_t seqTpms2 = 0;
+  (void)br.osdSnapshot(1310, &seqTpms2);
+  assert(seqTpms2 == seqTpms1);
+  br.feedLine("TPMS 1 230 34 0 91 235 35 0 3 165 38 0 1 225 33 0 4|iCar-C33|AA:BB:CC:DD:EE:FF", 1320);
+  uint32_t seqTpms3 = 0;
+  (void)br.osdSnapshot(1320, &seqTpms3);
+  assert(seqTpms3 != seqTpms2);
+
+  // Command validation & formatting + TPMS_SCAN_END clears scanning immediately
   txLines.clear();
   assert(!br.handleTpmsWsCmd("pair/INVALID/0/x", 1400));
   assert(!br.handleTpmsWsCmd("swap/2/2", 1400));
   assert(br.handleTpmsWsCmd("scan/1", 1400));
-  assert(br.handleTpmsWsCmd("pair/AA:BB:CC:DD:EE:FF/1/iCar-C33", 1400));
-  assert(br.handleTpmsWsCmd("swap/1/3", 1400));
-  assert(br.handleTpmsWsCmd("forget", 1400));
+  assert(br.osdSnapshot(1400).tpms.scanning);
+  br.feedLine("TPMS_SCAN_END", 1410);
+  assert(!br.osdSnapshot(1410).tpms.scanning);
+  assert(br.handleTpmsWsCmd("pair/AA:BB:CC:DD:EE:FF/1/iCar-C33", 1420));
+  assert(br.handleTpmsWsCmd("swap/1/3", 1420));
+  assert(br.handleTpmsWsCmd("forget", 1420));
   assert(txLines.size() == 4);
   assert(txLines[0] == "CMU:TPMS_SCAN 1\n");
   assert(txLines[1] == "CMU:TPMS_PAIR AA:BB:CC:DD:EE:FF 1 iCar-C33\n");
   assert(txLines[2] == "CMU:TPMS_SWAP 1 3\n");
   assert(txLines[3] == "CMU:TPMS_FORGET\n");
 
+  // OSD 0 (VietMap disconnect) immediately clears all HUD outputs
+  br.feedLine("OSD 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0,0,0,0,0,0,0,0", 1500);
+  assert(rec.clearSplimCnt >= 1 && rec.clearOverCnt >= 1 &&
+         rec.clearNavCnt >= 1 && rec.clearLaneCnt >= 1 && rec.clearNextCnt >= 1);
+
+  // Re-send OSD 1 with GPS overspeed=0; stale CAN overspeed (> 5s) expires & emits CANOVER -1
+  txLines.clear();
+  br.feedLine("OSD 1 60 48 0 0 0 0 0 0 0 0 0 0 0 0 0,0,0,0,0,0,0,0", 1550);
+  br.onCanOverspeed(1, 1550);
+  assert(br.osdSnapshot(1550).overspeed);
+  txLines.clear();
+  br.tick(6600);
+  assert(!br.osdSnapshot(6600).overspeed);
+  bool sawCanOverOff = false;
+  for (const auto &l : txLines) {
+    if (l == "CMU:CANOVER -1\n") sawCanOverOff = true;
+  }
+  assert(sawCanOverOff);
+
   // Serial timeout expires ESP32 & VietMap cleanly
-  br.tick(10000);
-  auto s4 = br.osdSnapshot(10000);
+  br.tick(15000);
+  auto s4 = br.osdSnapshot(15000);
   assert(!s4.tpms.esp32Connected && !s4.vietmapConnected);
   printf("  [PASS] testEsp32SerialBridge\n");
 }

@@ -1141,7 +1141,7 @@ then
         else
           # Disable splim_seriald startup hook so both writers never compete for /tmp/splim.
           killall -q splim_seriald 2>/dev/null || true
-          rm -f /data_persist/splim_seriald_start.sh "${MOD_DIR}/splim_seriald"
+          rm -f /data_persist/splim_seriald_start.sh "${MOD_DIR}/splim_seriald" "${MOD_DIR}/vmhud_bled"
           echo "  vmhud-ble installed (boot_strikes=0)"
         fi
       else

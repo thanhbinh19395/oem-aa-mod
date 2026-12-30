@@ -16,7 +16,7 @@ struct TpmsWheelState {
 
 inline bool operator==(const TpmsWheelState &a, const TpmsWheelState &b) {
   return a.bar100 == b.bar100 && a.tempC == b.tempC &&
-         a.alarm == b.alarm && a.ageS == b.ageS;
+         a.alarm == b.alarm && (a.ageS > 90u) == (b.ageS > 90u);
 }
 
 struct TpmsScanItem {

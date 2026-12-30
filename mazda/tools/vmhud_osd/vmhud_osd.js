@@ -105,6 +105,9 @@
     var ready = false;
     var pending = false;
     var tpmsPending = false;
+    var revSeq = 0;
+    var vmRev = 0;
+    var tpmsRev = 0;
     var ws = null;
     var reconnectTimer = null;
     var uiTimer = null;
@@ -154,6 +157,7 @@
     var scanKey = '';
     var swapMode = false;
     var swapFirst = -1;
+    var tpmsSeen = false;
     var lastSwapSeq = 0;
     var swapNotice = '';
     var swapNoticeUntil = 0;
@@ -391,7 +395,7 @@
             '.vmp-on{border-color:#78cdc0!important;background:#1f4a42!important}',
             '.vmp-focus{outline:2px solid #e6f7ff}',
             '.vmp-status{font-size:14px;color:#b2c9d8;margin-top:4px;min-height:18px}',
-            '.vmp-tab{box-sizing:border-box;background:#1b2c3a;color:#9fc0d6;border:2px solid #355066;border-radius:8px;font:bold 15px Arial,sans-serif;padding:5px 12px;margin-left:8px;cursor:pointer;vertical-align:middle}',
+            '.vmp-tab{box-sizing:border-box;background:#1b2c3a;color:#9fc0d6;border:2px solid #355066;border-radius:8px;font:bold 17px Arial,sans-serif;padding:6px 14px;margin-right:8px;margin-left:0;cursor:pointer;vertical-align:middle}',
             '.vmp-tab-on{color:#fff!important;border-color:#78cdc0!important;background:#1f4a42!important}',
             '#vmhud-tpms{position:absolute;top:0;left:0;z-index:99989;pointer-events:auto;cursor:move;-webkit-user-select:none;user-select:none;touch-action:none;font-family:Arial,sans-serif;display:none}',
             '.vmt-card{background:rgba(16,22,32,0.90);border:1px solid rgba(255,255,255,0.24);border-radius:12px;padding:4px;box-sizing:border-box;white-space:nowrap}',
@@ -417,7 +421,7 @@
             '.vmt-sm{box-sizing:border-box;background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:8px;font:bold 13px Arial,sans-serif;height:34px;padding:0 9px;margin-right:5px;cursor:pointer;vertical-align:middle}',
             '.vmt-tbox{display:inline-block;margin-right:10px;vertical-align:middle;white-space:nowrap}',
             '.vmt-tlbl{display:inline-block;font-size:12px;color:#9fc0d6;margin-right:4px;vertical-align:middle}',
-            '.vmt-tval{display:inline-block;font-size:13px;font-weight:bold;color:#fff;min-width:34px;text-align:center;vertical-align:middle}',
+            '.vmt-tval{display:inline-block;font-size:13px;font-weight:bold;color:#fff;min-width:58px;text-align:center;vertical-align:middle}',
             '.vmt-step{box-sizing:border-box;background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:6px;font:bold 14px Arial,sans-serif;width:28px;height:30px;padding:0;cursor:pointer;vertical-align:middle}',
             '.vmt-scan{margin-top:4px;min-height:36px;white-space:nowrap}',
             '.vmt-dev{box-sizing:border-box;background:#1b2c3a;color:#edf4f8;border:2px solid #456076;border-radius:7px;font:bold 12px Arial,sans-serif;height:32px;padding:0 8px;margin-right:6px;cursor:pointer}'
@@ -701,7 +705,7 @@
         var active = false;
         var st = tpmsState;
         if (previewMode) {
-            active = true;
+            active = (activeTab === 1 || (!!tpmsState.e && tpmsPrefs.tm > 0));
             st = TPMS_PREVIEW_STATE;
         } else if (!panelOpen && !isCam && ready && tpmsState.e &&
                    (tpmsState.c || tpmsHasAnyWheel(tpmsState))) {
@@ -716,9 +720,10 @@
         if (drag && drag.kind === 'tpms') { return; }
 
         ensureTpmsBubble();
+        function wKey(w) { return [w[0], w[1], w[2], w[3] > 90 ? 1 : 0].join(','); }
         var key = [
             tpmsPrefs.tu, tpmsPrefs.tt, tpmsPrefs.tmin, tpmsPrefs.tmax, tpmsPrefs.ttmax,
-            st.w[0].join(','), st.w[1].join(','), st.w[2].join(','), st.w[3].join(',')
+            wKey(st.w[0]), wKey(st.w[1]), wKey(st.w[2]), wKey(st.w[3])
         ].join('|');
         if (key !== tpmsKey) {
             tpmsKey = key;
@@ -758,7 +763,7 @@
         var st = liveState;
 
         if (previewMode) {
-            active = true;
+            active = (activeTab === 0 || prefs.m > 0);
             st = PREVIEW_STATE;
         } else if (!panelOpen && effMode > 0 && !isCam && ready && liveState.c) {
             var hasLim = liveState.lim >= 5 && liveState.lim <= 200;
@@ -918,6 +923,11 @@
         e.stopPropagation();
     }
 
+    function nextRev() {
+        revSeq = revSeq >= 2147483647 ? 1 : (revSeq + 1);
+        return revSeq;
+    }
+
     function sendTpmsSave() {
         if (!ws || ws.readyState !== 1) { return; }
         var msg = [
@@ -925,13 +935,14 @@
             tpmsPrefs.tm, tpmsPrefs.tx, tpmsPrefs.ty,
             tpmsPrefs.tu, tpmsPrefs.tt,
             tpmsPrefs.tmin, tpmsPrefs.tmax, tpmsPrefs.ttmax,
-            prefs.rev
+            tpmsRev
         ].join('/');
         try { ws.send(msg); } catch (err) {}
     }
 
     function saveTpmsPrefs() {
-        prefs.rev = prefs.rev >= 2147483647 ? 1 : (prefs.rev + 1);
+        tpmsRev = nextRev();
+        prefs.rev = tpmsRev;
         tpmsPending = true;
         updatePanel();
         sendTpmsSave();
@@ -952,7 +963,7 @@
         var msg = [
             'save',
             prefs.m, prefs.x, prefs.y, prefs.op,
-            prefs.sp, prefs.cam, prefs.la, prefs.tol, prefs.dbg, prefs.rev
+            prefs.sp, prefs.cam, prefs.la, prefs.tol, prefs.dbg, vmRev
         ].join('/');
         try {
             ws.send(msg);
@@ -962,7 +973,8 @@
     }
 
     function savePrefs() {
-        prefs.rev = prefs.rev >= 2147483647 ? 1 : (prefs.rev + 1);
+        vmRev = nextRev();
+        prefs.rev = vmRev;
         pending = true;
         updatePanel();
         sendSave();
@@ -1006,8 +1018,14 @@
         sock.onopen = function () {
             if (ws !== sock) { return; }
             ready = true;
-            if (pending) { sendSave(); }
-            if (tpmsPending) { sendTpmsSave(); }
+            if (pending && tpmsPending) {
+                if (vmRev <= tpmsRev) { sendSave(); sendTpmsSave(); }
+                else { sendTpmsSave(); sendSave(); }
+            } else if (pending) {
+                sendSave();
+            } else if (tpmsPending) {
+                sendTpmsSave();
+            }
             updatePanel();
         };
         sock.onmessage = function (e) {
@@ -1082,39 +1100,51 @@
                 w: data.t.w || [[-1, -128, 0, 0], [-1, -128, 0, 0], [-1, -128, 0, 0], [-1, -128, 0, 0]],
                 sd: data.t.sd || []
             };
-            if (tpmsState.sw && tpmsState.sw !== lastSwapSeq) {
+            if (!tpmsSeen) {
+                tpmsSeen = true;
+                lastSwapSeq = tpmsState.sw;
+            } else if (tpmsState.sw && tpmsState.sw !== lastSwapSeq) {
                 lastSwapSeq = tpmsState.sw;
                 swapNotice = '\u0110\u00e3 \u0111\u1ea3o l\u1ed1p th\u00e0nh c\u00f4ng!';
                 swapNoticeUntil = new Date().getTime() + 4000;
             }
         }
-        if (data.p && (!pending && !tpmsPending || data.p.rev === prefs.rev)) {
-            if (!drag || drag.kind !== 'vm') {
-                prefs.x = data.p.x;
-                prefs.y = data.p.y;
+        if (data.p) {
+            var rxRev = data.p.rev || 0;
+            if (!pending && !tpmsPending && rxRev > revSeq) {
+                revSeq = rxRev;
             }
-            prefs.m = data.p.m;
-            prefs.op = OP_LEVELS.indexOf(data.p.op) >= 0 ? data.p.op : 100;
-            prefs.sp = data.p.sp ? 1 : 0;
-            prefs.cam = data.p.cam ? 1 : 0;
-            prefs.la = data.p.la ? 1 : 0;
-            prefs.tol = data.p.tol || 0;
-            prefs.dbg = data.p.dbg ? 1 : 0;
-            prefs.rev = data.p.rev || 0;
-            pending = false;
+            if (!pending || rxRev === vmRev || (!tpmsPending && rxRev >= vmRev)) {
+                if (!drag || drag.kind !== 'vm') {
+                    prefs.x = data.p.x;
+                    prefs.y = data.p.y;
+                }
+                prefs.m = data.p.m;
+                prefs.op = OP_LEVELS.indexOf(data.p.op) >= 0 ? data.p.op : 100;
+                prefs.sp = data.p.sp ? 1 : 0;
+                prefs.cam = data.p.cam ? 1 : 0;
+                prefs.la = data.p.la ? 1 : 0;
+                prefs.tol = data.p.tol || 0;
+                prefs.dbg = data.p.dbg ? 1 : 0;
+                prefs.rev = rxRev;
+                pending = false;
+            }
         }
-        if (data.tp && (!tpmsPending || (data.p && data.p.rev === prefs.rev))) {
-            if (!drag || drag.kind !== 'tpms') {
-                tpmsPrefs.tx = data.tp.tx;
-                tpmsPrefs.ty = data.tp.ty;
+        if (data.tp) {
+            var tRxRev = data.p ? (data.p.rev || 0) : 0;
+            if (!tpmsPending || (data.p && (tRxRev === tpmsRev || (!pending && tRxRev >= tpmsRev)))) {
+                if (!drag || drag.kind !== 'tpms') {
+                    tpmsPrefs.tx = data.tp.tx;
+                    tpmsPrefs.ty = data.tp.ty;
+                }
+                tpmsPrefs.tm = data.tp.tm;
+                tpmsPrefs.tu = data.tp.tu || 0;
+                tpmsPrefs.tt = data.tp.tt ? 1 : 0;
+                tpmsPrefs.tmin = data.tp.tmin || 18;
+                tpmsPrefs.tmax = data.tp.tmax || 32;
+                tpmsPrefs.ttmax = data.tp.ttmax || 70;
+                tpmsPending = false;
             }
-            tpmsPrefs.tm = data.tp.tm;
-            tpmsPrefs.tu = data.tp.tu || 0;
-            tpmsPrefs.tt = data.tp.tt ? 1 : 0;
-            tpmsPrefs.tmin = data.tp.tmin || 18;
-            tpmsPrefs.tmax = data.tp.tmax || 32;
-            tpmsPrefs.ttmax = data.tp.ttmax || 70;
-            tpmsPending = false;
         }
         updatePanel();
         updateBubble();
@@ -1152,7 +1182,6 @@
         panelEl.id = 'vmhud-panel';
 
         var hdr = el('div', 'vmp-hdr', null, panelEl);
-        el('h2', '', 'VietMap', hdr);
         tabVmBtn = el('button', 'vmp-tab', 'VietMap', hdr);
         tabVmBtn.type = 'button';
         tabVmBtn.onclick = function () { switchTab(0); };
@@ -1437,7 +1466,7 @@
             if (th.cfg.key === 'ttmax') {
                 th.el.textContent = fmtTemp(tpmsPrefs.ttmax);
             } else {
-                th.el.textContent = (tpmsPrefs[th.cfg.key] / 10).toFixed(1) + 'b';
+                th.el.textContent = fmtPressure(tpmsPrefs[th.cfg.key] * 10) + ' ' + TPMS_UNITS[tpmsPrefs.tu];
             }
         }
         scanBtnRef.textContent = tpmsState.sc ? 'D\u1eebng qu\u00e9t' : 'Qu\u00e9t C33';
@@ -1584,7 +1613,10 @@
         buildPanel();
         panelOpen = true;
         previewMode = false;
-        focusIdx = prefs.m;
+        swapMode = false;
+        swapFirst = -1;
+        focusIdx = (activeTab === 0) ? prefs.m : 0;
+        rebuildControls();
         openedApp = currentApp();
         openedCtx = currentCtx();
         document.addEventListener('keydown', onKeyDown, true);
@@ -1600,6 +1632,8 @@
         if (!panelOpen) { return; }
         panelOpen = false;
         previewMode = false;
+        swapMode = false;
+        swapFirst = -1;
         if (panelEl) { panelEl.style.display = 'none'; }
         if (doneBarEl) { doneBarEl.style.display = 'none'; }
         document.removeEventListener('keydown', onKeyDown, true);

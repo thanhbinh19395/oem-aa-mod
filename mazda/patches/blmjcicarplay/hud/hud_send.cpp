@@ -1148,7 +1148,8 @@ void *sender_main(void *)
         if (on_cmu_ble) {
             LOGD("hud sender: on-CMU BLE active — skipping splim_seriald auto-launch");
         } else {
-            (void)system("LD_PRELOAD= LD_LIBRARY_PATH= pgrep -f 'splim_seriald|vmhud_bled' >/dev/null 2>&1 || "
+            (void)system("LD_PRELOAD= LD_LIBRARY_PATH= pgrep splim_seriald >/dev/null 2>&1 || "
+                         "LD_PRELOAD= LD_LIBRARY_PATH= pgrep vmhud_bled >/dev/null 2>&1 || "
                          "LD_PRELOAD= LD_LIBRARY_PATH= setsid sh /data_persist/splim_seriald_start.sh >/dev/null 2>&1 &");
         }
     }

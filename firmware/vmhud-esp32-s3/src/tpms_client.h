@@ -61,6 +61,7 @@ class TpmsClient {
 
   void startScan(uint32_t durationMs = 12000u) {
     if (scanning_) return;
+    cancelConnecting();
     {
       std::lock_guard<std::mutex> g(mutex_);
       devHead_ = 0;
@@ -72,6 +73,7 @@ class TpmsClient {
     scan->clearResults();
     if (!scan->start(durationMs, false, true)) {
       scanning_ = false;
+      scanEndEmitPending_ = true;
     }
     dirtyEmit_ = true;
   }
@@ -80,12 +82,14 @@ class TpmsClient {
     if (!scanning_) return;
     NimBLEDevice::getScan()->stop();
     scanning_ = false;
+    scanEndEmitPending_ = true;
     dirtyEmit_ = true;
   }
 
   void pair(const char *mac, uint8_t addrType, const char *name) {
     if (!isValidMac(mac)) return;
     stopScan();
+    cancelConnecting();
     char upperMac[18];
     for (size_t i = 0; i < 17u; ++i) {
       upperMac[i] = static_cast<char>(toupper(static_cast<unsigned char>(mac[i])));
@@ -106,12 +110,13 @@ class TpmsClient {
     }
     resetReadings();
     disconnectNow();
-    nextConnectTryMs_ = 0;
+    nextConnectTryMs_ = millis();
     dirtyEmit_ = true;
   }
 
   void forget() {
     stopScan();
+    cancelConnecting();
     disconnectNow();
     {
       std::lock_guard<std::mutex> g(mutex_);
@@ -164,21 +169,53 @@ class TpmsClient {
     if (scanEndedFlag_) {
       scanEndedFlag_ = false;
       scanning_ = false;
+      scanEndEmitPending_ = true;
       dirtyEmit_ = true;
     }
     if (scanning_ && static_cast<int32_t>(now - scanEndMs_) >= 0) {
       stopScan();
     }
+    if (scanEndEmitPending_ && emit) {
+      scanEndEmitPending_ = false;
+      static const char kScanEnd[] = "TPMS_SCAN_END\n";
+      emit(kScanEnd, sizeof(kScanEnd) - 1u);
+    }
 
-    // 2. Drain disconnected notification flag from NimBLE task.
+    // 2. Drain connection / disconnection flags from NimBLE task.
     if (disconnectedFlag_) {
       disconnectedFlag_ = false;
+      connectReadyFlag_ = false;
+      connectFailFlag_ = false;
+      connecting_ = false;
       connected_ = false;
       notifyChar_ = nullptr;
       writeChar_ = nullptr;
       framer_.reset();
       nextConnectTryMs_ = now + 3000u;
       dirtyEmit_ = true;
+    }
+    if (connectFailFlag_) {
+      connectFailFlag_ = false;
+      connecting_ = false;
+      nextConnectTryMs_ = now + 4000u;
+    }
+    if (connecting_ && static_cast<int32_t>(now - connectStartedMs_) >= 4000) {
+      cancelConnecting();
+      nextConnectTryMs_ = now + 4000u;
+    }
+    if (connectReadyFlag_) {
+      connectReadyFlag_ = false;
+      connecting_ = false;
+      char savedCheck = '\0';
+      {
+        std::lock_guard<std::mutex> g(mutex_);
+        savedCheck = savedMac_[0];
+      }
+      if (savedCheck == '\0') {
+        disconnectNow();
+      } else {
+        finishSubscribe(now);
+      }
     }
 
     // 3. Drain incoming TPMS notify bytes and decode 0xFC frames.
@@ -217,7 +254,7 @@ class TpmsClient {
       }
     }
 
-    // 5. Auto-reconnect to saved iCar C33 when idle (never while scanning).
+    // 5. Auto-reconnect to saved iCar C33 asynchronously when idle (never while scanning).
     char macCopy[18] = {};
     uint8_t atCopy = 0;
     {
@@ -225,10 +262,10 @@ class TpmsClient {
       snprintf(macCopy, sizeof(macCopy), "%s", savedMac_);
       atCopy = savedAddrType_;
     }
-    if (!connected_ && !scanning_ && macCopy[0] != '\0' &&
+    if (!connected_ && !connecting_ && !scanning_ && macCopy[0] != '\0' &&
         static_cast<int32_t>(now - nextConnectTryMs_) >= 0) {
       nextConnectTryMs_ = now + 4000u;
-      tryConnect(macCopy, atCopy, now);
+      startAsyncConnect(macCopy, atCopy, now);
     }
 
     // 6. Emit TPMS snapshot line on change or every 2 s keepalive.
@@ -260,9 +297,11 @@ class TpmsClient {
 
   struct ClientCB : NimBLEClientCallbacks {
     TpmsClient *owner = nullptr;
-    void onConnect(NimBLEClient *) override {}
+    void onConnect(NimBLEClient *) override {
+      if (owner) owner->connectReadyFlag_ = true;
+    }
     void onConnectFail(NimBLEClient *, int) override {
-      if (owner) owner->disconnectedFlag_ = true;
+      if (owner) owner->connectFailFlag_ = true;
     }
     void onDisconnect(NimBLEClient *, int) override {
       if (owner) owner->disconnectedFlag_ = true;
@@ -379,7 +418,18 @@ class TpmsClient {
     framer_.reset();
   }
 
-  void tryConnect(const char *mac, uint8_t addrType, uint32_t now) {
+  void cancelConnecting() {
+    if (connecting_) {
+      if (client_) {
+        client_->cancelConnect();
+      }
+      connecting_ = false;
+      connectReadyFlag_ = false;
+      connectFailFlag_ = false;
+    }
+  }
+
+  void startAsyncConnect(const char *mac, uint8_t addrType, uint32_t now) {
     if (!client_) {
       client_ = NimBLEDevice::createClient();
       if (!client_) return;
@@ -391,8 +441,25 @@ class TpmsClient {
       return;
     }
 
+    connectReadyFlag_ = false;
+    connectFailFlag_ = false;
+    disconnectedFlag_ = false;
+
     NimBLEAddress addr(std::string(mac), addrType);
-    if (!client_->connect(addr)) {
+    // Async connect so loop() never blocks; skip MTU exchange (C33 frames are <= 19 B).
+    if (client_->connect(addr, true, true, false)) {
+      connecting_ = true;
+      connectStartedMs_ = now;
+    } else {
+      connecting_ = false;
+      nextConnectTryMs_ = now + 4000u;
+    }
+  }
+
+  void finishSubscribe(uint32_t now) {
+    if (!client_ || !client_->isConnected()) {
+      connected_ = false;
+      nextConnectTryMs_ = now + 4000u;
       return;
     }
 
@@ -402,6 +469,8 @@ class TpmsClient {
     if (!svc) svc = client_->getService("1111FFE1-0000-1000-8000-00805F9B89F5");
     if (!svc) {
       client_->disconnect();
+      connected_ = false;
+      nextConnectTryMs_ = now + 4000u;
       return;
     }
 
@@ -430,6 +499,8 @@ class TpmsClient {
     NimBLERemoteCharacteristic *nChar = prefNotify ? prefNotify : fallbackNotify;
     if (!nChar) {
       client_->disconnect();
+      connected_ = false;
+      nextConnectTryMs_ = now + 4000u;
       return;
     }
 
@@ -439,6 +510,8 @@ class TpmsClient {
     const bool useNotify = nChar->canNotify();
     if (!nChar->subscribe(useNotify, cb)) {
       client_->disconnect();
+      connected_ = false;
+      nextConnectTryMs_ = now + 4000u;
       return;
     }
 
@@ -547,11 +620,16 @@ class TpmsClient {
   uint8_t  pendingSwapW2_ = 0;
 
   volatile bool connected_ = false;
+  bool          connecting_ = false;
+  volatile bool connectReadyFlag_ = false;
+  volatile bool connectFailFlag_ = false;
   volatile bool scanning_ = false;
   volatile bool scanEndedFlag_ = false;
+  bool          scanEndEmitPending_ = false;
   volatile bool disconnectedFlag_ = false;
   bool          dirtyEmit_ = false;
   uint32_t      scanEndMs_ = 0;
+  uint32_t      connectStartedMs_ = 0;
   uint32_t      nextConnectTryMs_ = 0;
   uint32_t      lastEmitMs_ = 0;
 

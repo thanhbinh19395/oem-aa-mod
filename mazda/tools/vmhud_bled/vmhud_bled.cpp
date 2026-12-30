@@ -649,9 +649,9 @@ void drainCanSocketSerial(vmhud_ble::Esp32SerialBridge &serial) {
     }
     for (ssize_t i = 0; i < n; ++i) {
       const char ch = static_cast<char>(buf[i]);
-      if (ch == 'O') serial.onCanSpeed(-1, 1, nowMs);
-      else if (ch == 'o') serial.onCanSpeed(-1, 0, nowMs);
-      else if (ch == 'C') serial.onCanSpeed(-1, -1, nowMs);
+      if (ch == 'O') serial.onCanOverspeed(1, nowMs);
+      else if (ch == 'o') serial.onCanOverspeed(0, nowMs);
+      else if (ch == 'C') serial.onCanOverspeed(-1, nowMs);
     }
   }
 }

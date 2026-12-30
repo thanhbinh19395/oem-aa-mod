@@ -66,6 +66,24 @@ class Esp32SerialBridge {
     rxDiscard_ = false;
   }
 
+  void onCanOverspeed(int8_t overState, uint64_t nowMs) {
+    if (overState < 0) {
+      canOverActive_ = false;
+      canOverspeed_ = false;
+      lastCanOverMs_ = 0;
+    } else {
+      canOverActive_ = true;
+      canOverspeed_ = (overState != 0);
+      lastCanOverMs_ = nowMs ? nowMs : 1u;
+    }
+    if (overState != lastSentCanOver_) {
+      lastSentCanOver_ = overState;
+      char cmd[24];
+      int n = snprintf(cmd, sizeof(cmd), "CANOVER %d", static_cast<int>(overState));
+      if (n > 0) sendCmuCommand(cmd);
+    }
+  }
+
   void onCanSpeed(int16_t speedKmh, int8_t overState, uint64_t nowMs) {
     if (speedKmh < 0) {
       canSpeedKmh_ = -1;
@@ -74,19 +92,7 @@ class Esp32SerialBridge {
       canSpeedKmh_ = (speedKmh > 300) ? 300 : speedKmh;
       lastCanSpeedMs_ = nowMs;
     }
-    if (overState < 0) {
-      canOverActive_ = false;
-      canOverspeed_ = false;
-    } else {
-      canOverActive_ = true;
-      canOverspeed_ = (overState != 0);
-    }
-    if (overState != lastSentCanOver_) {
-      lastSentCanOver_ = overState;
-      char cmd[24];
-      int n = snprintf(cmd, sizeof(cmd), "CANOVER %d", static_cast<int>(overState));
-      if (n > 0) sendCmuCommand(cmd);
-    }
+    onCanOverspeed(overState, nowMs);
   }
 
   bool sendCmuCommand(const char *cmd) {
@@ -186,6 +192,20 @@ class Esp32SerialBridge {
         sendHeartbeat();
         sendLiveActivity();
         sendOverTol();
+        if (canOverActive_) {
+          sendCanOverNow();
+        }
+      }
+    }
+
+    if (canOverActive_ && lastCanOverMs_ != 0u &&
+        elapsed(nowMs, lastCanOverMs_) > kSpeedStaleMs) {
+      canOverActive_ = false;
+      canOverspeed_ = false;
+      lastCanOverMs_ = 0;
+      if (lastSentCanOver_ != -1) {
+        lastSentCanOver_ = -1;
+        sendCmuCommand("CANOVER -1");
       }
     }
 
@@ -268,6 +288,9 @@ class Esp32SerialBridge {
       sendLiveActivity();
       sendOverTol();
       lastSentCanOver_ = -2;
+      if (canOverActive_) {
+        sendCanOverNow();
+      }
     }
 
     if (strcmp(line, "PING") == 0) {
@@ -343,6 +366,10 @@ class Esp32SerialBridge {
     }
     if (strncmp(line, "OSD ", 4) == 0) {
       parseOsdLine(line + 4, nowMs);
+      return;
+    }
+    if (strcmp(line, "TPMS_SCAN_END") == 0) {
+      tpms_.scanning = false;
       return;
     }
     if (strncmp(line, "TPMS_DEV ", 9) == 0) {
@@ -452,6 +479,13 @@ class Esp32SerialBridge {
     snprintf(cmd, sizeof(cmd), "OVERTOL %u", static_cast<unsigned>(overTol_));
     sendCmuCommand(cmd);
   }
+  void sendCanOverNow() {
+    const int8_t st = canOverActive_ ? (canOverspeed_ ? 1 : 0) : -1;
+    lastSentCanOver_ = st;
+    char cmd[24];
+    snprintf(cmd, sizeof(cmd), "CANOVER %d", static_cast<int>(st));
+    sendCmuCommand(cmd);
+  }
 
   void clearHudOutputs() {
     if (cb_.clearSplim) cb_.clearSplim(cb_.ctx);
@@ -471,18 +505,18 @@ class Esp32SerialBridge {
       DIR *dir = opendir("/dev");
       if (!dir) return false;
       const size_t plen = strlen(kPrefixes[p]);
-      char found[64] = {};
       struct dirent *ent = nullptr;
       while ((ent = readdir(dir)) != nullptr) {
         if (strncmp(ent->d_name, kPrefixes[p], plen) == 0) {
-          snprintf(found, sizeof(found), "/dev/%s", ent->d_name);
-          break;
+          char cand[64];
+          snprintf(cand, sizeof(cand), "/dev/%s", ent->d_name);
+          if (openSerialPath(cand)) {
+            closedir(dir);
+            return true;
+          }
         }
       }
       closedir(dir);
-      if (found[0] && openSerialPath(found)) {
-        return true;
-      }
     }
     return false;
   }
@@ -519,6 +553,8 @@ class Esp32SerialBridge {
                      &u1, &u1d, &u2, &u2d, &nav, &ni, &ndi, lanesStr);
     if (got < 15) return;
 
+    const bool prevVm = rawVmConnected_;
+    const uint8_t prevLim = rawLim_;
     rawVmConnected_ = (c != 0u);
     rawLim_ = (lim <= 255u) ? static_cast<uint8_t>(lim) : 0u;
     rawGpsSpeed_ = (spd >= 0 && spd <= 300) ? static_cast<int16_t>(spd) : -1;
@@ -545,6 +581,13 @@ class Esp32SerialBridge {
         if (*p == ',') ++p;
         else break;
       }
+    }
+    if (prevVm && !rawVmConnected_) {
+      clearHudOutputs();
+    } else if (rawVmConnected_ && prevLim != 0u && rawLim_ == 0u) {
+      if (cb_.clearSplim) cb_.clearSplim(cb_.ctx);
+      if (cb_.clearOver) cb_.clearOver(cb_.ctx);
+      if (cb_.wakeHud) cb_.wakeHud(cb_.ctx, 'W');
     }
   }
 
@@ -654,6 +697,7 @@ class Esp32SerialBridge {
   uint64_t lastCanSpeedMs_ = 0u;
   bool     canOverActive_ = false;
   bool     canOverspeed_ = false;
+  uint64_t lastCanOverMs_ = 0u;
   int8_t   lastSentCanOver_ = -2;
 
   uint64_t lastSerialRxMs_ = 0u;

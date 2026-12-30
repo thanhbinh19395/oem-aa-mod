@@ -105,6 +105,7 @@ static std::atomic<uint16_t> g_nextDist{0};
 static std::atomic<uint32_t> g_nextRxMs{0};
 static std::atomic<bool>     g_nextResetReq{false};
 static std::atomic<bool>     g_overClearReq{false};
+static std::atomic<bool>     g_cphNotifiedResetReq{false};
 
 // loop()-owned CarPlay Helper, overspeed, and upcoming speed-limit edge-trigger latch state.
 static vmhud::CphTelemetryState g_lastCphBuiltState;
@@ -702,6 +703,7 @@ struct ServerCB : NimBLEServerCallbacks {
       if (g_subCphLog.exchange(false, std::memory_order_release)) {
         g_cphLogCancelReq.store(true, std::memory_order_release);
       }
+      g_cphNotifiedResetReq.store(true, std::memory_order_release);
       g_cphConn.store(BLE_HS_CONN_HANDLE_NONE, std::memory_order_release);
     }
     if (h == g_conn.load(std::memory_order_acquire)) {
@@ -731,6 +733,8 @@ struct SubscribeCB : NimBLECharacteristicCallbacks {
         if (!g_subH50.load(std::memory_order_relaxed)) {
           startConnectable();
         }
+      } else {
+        g_cphNotifiedResetReq.store(true, std::memory_order_release);
       }
       debugLogf("[CPH] FFF9 sub=%u handle=%u\n", (unsigned)enabled, (unsigned)h);
       return;
@@ -1086,7 +1090,7 @@ static void processCmuSerial() {
           char mac[18] = {0};
           unsigned at = 0;
           int consumed = 0;
-          if (sscanf(msg + 10, "%17s %u%n", mac, &at, &consumed) >= 1) {
+          if (sscanf(msg + 10, "%17s %u%n", mac, &at, &consumed) >= 2) {
             const char *nm = msg + 10 + consumed;
             while (*nm == ' ') ++nm;
             g_tpms.pair(mac, static_cast<uint8_t>(at ? 1 : 0), nm);
@@ -1249,6 +1253,9 @@ void loop() {
     }
   } else {
     g_splimForceEmit.store(false, std::memory_order_relaxed);
+    if (g_lastEmittedLimit.exchange(0, std::memory_order_relaxed) != 0) {
+      serialWriteLine("SPLIM 0\n", 8);
+    }
     if (!g_navGuiding && elapsedSince(now, g_lastKeepaliveMs) >= kKeepaliveMs) {
       g_lastKeepaliveMs = now;
       serialWriteLine("PING\n", 5);
@@ -1373,7 +1380,10 @@ void loop() {
       g_hudOverspeed = false;
       if (g_lastEmittedOver) emitOver(false);
     }
-    g_hudOverspeed = speedFresh ? vmhud::evaluateOverspeed(lim, curSpd, g_hudOverspeed) : false;
+    g_hudOverspeed = speedFresh
+                         ? vmhud::evaluateOverspeed(lim, curSpd, g_hudOverspeed,
+                                                    g_overTol.load(std::memory_order_relaxed))
+                         : false;
     if (g_hudOverspeed != g_lastEmittedOver ||
         (g_hudOverspeed && elapsedSince(now, g_lastOverEmitMs) >= kKeepaliveMs)) {
       emitOver(g_hudOverspeed);
@@ -1432,6 +1442,9 @@ void loop() {
       g_cphWireInit = true;
     }
 
+    if (g_cphNotifiedResetReq.exchange(false, std::memory_order_acquire)) {
+      g_lastCphNotified = vmhud::CphTelemetryState{};
+    }
     const bool forceCph = g_cphForceNotify.exchange(false, std::memory_order_acquire);
     if (g_subCph.load(std::memory_order_acquire)) {
       const uint16_t cphH = g_cphConn.load(std::memory_order_acquire);
@@ -1457,10 +1470,15 @@ void loop() {
                            : -1;
     const int8_t canOv = g_canOverState.load(std::memory_order_relaxed);
     const bool effOver = (lim >= 5 && lim <= 200) && (canOv >= 0 ? (canOv != 0) : g_hudOverspeed);
-    const uint8_t upSign = vmActive ? g_upcomingSignCode.load(std::memory_order_acquire) : 0u;
-    const uint16_t upDist = vmActive ? g_upcomingSignDist.load(std::memory_order_relaxed) : 0u;
-    const uint8_t upSign2 = vmActive ? g_upcomingSign2Code.load(std::memory_order_acquire) : 0u;
-    const uint16_t upDist2 = vmActive ? g_upcomingSign2Dist.load(std::memory_order_relaxed) : 0u;
+    const uint8_t rawUp1 = vmActive ? g_upcomingSignCode.load(std::memory_order_acquire) : 0u;
+    const bool upFresh = (rawUp1 != vmhud::kSignNone) &&
+                         (elapsedSince(now, g_upcomingSignRxMs.load(std::memory_order_relaxed)) <= kSignDistStaleMs);
+    const uint8_t upSign = upFresh ? rawUp1 : 0u;
+    const uint16_t upDist = upFresh ? g_upcomingSignDist.load(std::memory_order_relaxed) : 0u;
+    const uint8_t upSign2 = upFresh ? g_upcomingSign2Code.load(std::memory_order_acquire) : 0u;
+    const uint16_t upDist2 = (upFresh && upSign2 != vmhud::kSignNone)
+                                 ? g_upcomingSign2Dist.load(std::memory_order_relaxed)
+                                 : 0u;
     const uint8_t nextLim = (vmActive && candNextLim >= 5 && candNextLim <= 200 && candNextLim != lim) ? candNextLim : 0u;
     const uint16_t nextDist = (nextLim != 0u) ? candNextDist : 0u;
     char osdLine[160];
