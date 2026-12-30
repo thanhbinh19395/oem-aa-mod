@@ -27,6 +27,7 @@
 
 #include "ble_gatt_server.h"
 #include "common/vmhud_ipc.h"
+#include "esp32_serial_bridge.h"
 #include "hci_le_transport.h"
 #include "osd_ws_server.h"
 #include "vmhud_engine.h"
@@ -301,15 +302,16 @@ enum TmpSlot {
 };
 
 struct DaemonCtx {
-  vmhud_ble::HciLeTransport *hci = nullptr;
-  vmhud_ble::BleGattServer  *gatt = nullptr;
-  vmhud_ble::VmhudEngine    *engine = nullptr;
-  vmhud_ble::OsdWsServer    *osd = nullptr;
-  VmhudIpcPacket             ipcState;
-  bool                       ipcDirty = false;
-  bool                       tmpDirty[5] = {};
-  bool                       needReAdv = false;
-  bool                       muxLeReady = false;
+  vmhud_ble::HciLeTransport    *hci = nullptr;
+  vmhud_ble::BleGattServer     *gatt = nullptr;
+  vmhud_ble::VmhudEngine       *engine = nullptr;
+  vmhud_ble::Esp32SerialBridge *serial = nullptr;
+  vmhud_ble::OsdWsServer       *osd = nullptr;
+  VmhudIpcPacket                ipcState;
+  bool                          ipcDirty = false;
+  bool                          tmpDirty[5] = {};
+  bool                          needReAdv = false;
+  bool                          muxLeReady = false;
 };
 
 bool pushIpcSnapshot(DaemonCtx *d) {
@@ -598,25 +600,208 @@ void cbSetOverTol(void *ctx, uint8_t tol) {
 
 void onOsdPrefsChanged(void *ctx, const vmhud_ble::OsdPrefs &prev, const vmhud_ble::OsdPrefs &next) {
   auto *d = static_cast<DaemonCtx *>(ctx);
-  if (!d || !d->engine) return;
+  if (!d) return;
   if (next.liveActivity != prev.liveActivity) {
-    d->engine->setLiveActivityEnabled(next.liveActivity != 0u);
+    if (d->engine) d->engine->setLiveActivityEnabled(next.liveActivity != 0u);
+    if (d->serial) d->serial->setLiveActivityEnabled(next.liveActivity != 0u);
     bledLogf(0, "OSD live_activity=%u", static_cast<unsigned>(next.liveActivity));
   }
   if (next.cameraAlerts != prev.cameraAlerts) {
-    d->engine->setCameraAlertsEnabled(next.cameraAlerts != 0u);
+    if (d->engine) d->engine->setCameraAlertsEnabled(next.cameraAlerts != 0u);
+    if (d->serial) d->serial->setCameraAlertsEnabled(next.cameraAlerts != 0u);
     bledLogf(0, "OSD camera_alerts=%u", static_cast<unsigned>(next.cameraAlerts));
   }
   if (next.overTol != prev.overTol) {
-    d->engine->setOverTol(next.overTol);
+    if (d->engine) d->engine->setOverTol(next.overTol);
+    if (d->serial) d->serial->setOverTol(next.overTol);
     persistOverTolLocal(d, next.overTol);
     bledLogf(0, "OSD over_tol=%u", static_cast<unsigned>(next.overTol));
   }
   if (next.debug != prev.debug) {
-    d->engine->setDebugEnabled(next.debug != 0u);
+    if (d->engine) d->engine->setDebugEnabled(next.debug != 0u);
+    if (d->serial) d->serial->setDebugEnabled(next.debug != 0u);
     applyDebugModeLocal(next.debug ? 1 : 0);
     notifyHudEvent(next.debug ? 'D' : 'd');
   }
+}
+
+void onTpmsWsCmd(void *ctx, const char *cmd) {
+  auto *d = static_cast<DaemonCtx *>(ctx);
+  if (!d || !d->serial || !cmd) return;
+  if (!d->serial->handleTpmsWsCmd(cmd, vmhud_ble::monotonicMs())) {
+    bledLogf(0, "TPMS cmd rejected: %s", cmd);
+  }
+}
+
+void drainCanSocketSerial(vmhud_ble::Esp32SerialBridge &serial) {
+  if (g_canFd < 0) return;
+  uint8_t buf[64];
+  ssize_t n;
+  while ((n = recv(g_canFd, buf, sizeof(buf), MSG_DONTWAIT)) > 0) {
+    const uint64_t nowMs = vmhud_ble::monotonicMs();
+    if (n == 4 && buf[0] == 'S') {
+      const int8_t overState = static_cast<int8_t>(buf[1]);
+      const uint16_t rawSpd = static_cast<uint16_t>(buf[2]) |
+                              (static_cast<uint16_t>(buf[3]) << 8);
+      const int16_t kmh = (rawSpd == 0xFFFFu) ? -1 : static_cast<int16_t>(rawSpd);
+      serial.onCanSpeed(kmh, overState, nowMs);
+      continue;
+    }
+    for (ssize_t i = 0; i < n; ++i) {
+      const char ch = static_cast<char>(buf[i]);
+      if (ch == 'O') serial.onCanSpeed(-1, 1, nowMs);
+      else if (ch == 'o') serial.onCanSpeed(-1, 0, nowMs);
+      else if (ch == 'C') serial.onCanSpeed(-1, -1, nowMs);
+    }
+  }
+}
+
+void cbLog(void *, int isError, const char *msg);
+
+int runSerialBridgeMode(const char *explicitDev) {
+  signal(SIGPIPE, SIG_IGN);
+  signal(SIGTERM, onSignal);
+  signal(SIGINT, onSignal);
+
+  long maxFd = sysconf(_SC_OPEN_MAX);
+  if (maxFd < 256) maxFd = 256;
+  if (maxFd > 1024) maxFd = 1024;
+  for (int fd = 3; fd < static_cast<int>(maxFd); ++fd) close(fd);
+
+  if (acquireLock() != 0) return 1;
+
+  initWakeSocket();
+  initCanSocket();
+
+  cbClearSplim(nullptr);
+  cbClearOver(nullptr);
+  cbClearNav(nullptr);
+  cbClearLane(nullptr);
+  cbClearNextSplim(nullptr);
+
+  vmhud_ble::OsdPrefs osdPrefs;
+  if (!vmhud_ble::loadOsdPrefs(kOsdPrefsPath, osdPrefs)) {
+    osdPrefs.overTol = loadPersistedOverTol();
+  }
+  if (osdPrefs.debug != 0u) {
+    applyDebugModeLocal(1);
+    notifyHudEvent('D');
+  } else {
+    unlink(kDebugFlagPath);
+    unlink(kDebugFlagTmp);
+    unlink(kBledLogPath);
+    g_debugEnabled = false;
+  }
+
+  vmhud_ble::Esp32SerialBridge serial;
+  vmhud_ble::OsdWsServer osdServer;
+
+  DaemonCtx dctx;
+  dctx.serial = &serial;
+  dctx.osd = &osdServer;
+  vmhud_ipc_init(&dctx.ipcState);
+  dctx.ipcState.over_tol = osdPrefs.overTol;
+
+  vmhud_ble::EngineCallbacks ecb;
+  ecb.ctx = &dctx;
+  ecb.writeSplim = cbWriteSplim;
+  ecb.clearSplim = cbClearSplim;
+  ecb.writeOver = cbWriteOver;
+  ecb.clearOver = cbClearOver;
+  ecb.writeNextSplim = cbWriteNextSplim;
+  ecb.clearNextSplim = cbClearNextSplim;
+  ecb.writeNav = cbWriteNav;
+  ecb.clearNav = cbClearNav;
+  ecb.writeLane = cbWriteLane;
+  ecb.clearLane = cbClearLane;
+  ecb.wakeHud = cbWakeHud;
+  ecb.setDebugMode = cbSetDebugMode;
+  ecb.setOverTol = cbSetOverTol;
+  ecb.onLog = cbLog;
+  serial.setCallbacks(ecb);
+  serial.setExplicitDevice(explicitDev);
+  serial.setLiveActivityEnabled(osdPrefs.liveActivity != 0u);
+  serial.setCameraAlertsEnabled(osdPrefs.cameraAlerts != 0u);
+  serial.setOverTol(osdPrefs.overTol);
+  serial.setDebugEnabled(osdPrefs.debug != 0u);
+
+  char osdToken[33] = {};
+  if (vmhud_ble::loadOsdToken(kOsdTokenPath, osdToken)) {
+    osdServer.configure(kOsdPrefsPath, osdToken, osdPrefs, onOsdPrefsChanged, &dctx, onTpmsWsCmd);
+    if (osdServer.start("127.0.0.1", kOsdWsPort)) {
+      fprintf(stderr, "[VMHUD-BLE] SERIAL mode OSD WS listening on 127.0.0.1:%u\n",
+              static_cast<unsigned>(osdServer.boundPort()));
+    } else {
+      bledLogf(1, "OSD WS bind failed on 127.0.0.1:%u: %s",
+               static_cast<unsigned>(kOsdWsPort), strerror(errno));
+    }
+  } else {
+    osdServer.configure(kOsdPrefsPath, "", osdPrefs, onOsdPrefsChanged, &dctx, onTpmsWsCmd);
+    fprintf(stderr, "[VMHUD-BLE] SERIAL mode OSD WS disabled (no token at %s)\n", kOsdTokenPath);
+  }
+
+  fprintf(stderr, "[VMHUD-BLE] SERIAL bridge started (dev=%s)\n",
+          (explicitDev && explicitDev[0]) ? explicitDev : "auto ttyACM*/ttyUSB*");
+
+  while (!g_stop) {
+    struct pollfd pfds[10];
+    size_t nfds = 0;
+    int serIdx = -1;
+    if (serial.fd() >= 0) {
+      serIdx = static_cast<int>(nfds);
+      pfds[nfds].fd = serial.fd();
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      ++nfds;
+    }
+    int canIdx = -1;
+    if (g_canFd >= 0) {
+      canIdx = static_cast<int>(nfds);
+      pfds[nfds].fd = g_canFd;
+      pfds[nfds].events = POLLIN;
+      pfds[nfds].revents = 0;
+      ++nfds;
+    }
+    const size_t osdStart = nfds;
+    const size_t osdCount = osdServer.fillPollFds(pfds + osdStart, 10u - osdStart);
+    nfds += osdCount;
+
+    int pr = poll(pfds, static_cast<nfds_t>(nfds), 250);
+    if (pr < 0 && errno != EINTR) break;
+
+    const uint64_t nowMs = vmhud_ble::monotonicMs();
+    if (serIdx >= 0 && (pfds[serIdx].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+        !(pfds[serIdx].revents & POLLIN)) {
+      serial.closeSerial();
+    } else if (serIdx >= 0 && (pfds[serIdx].revents & POLLIN)) {
+      serial.handleReadable(nowMs);
+    }
+    if (canIdx >= 0 && (pfds[canIdx].revents & POLLIN)) {
+      drainCanSocketSerial(serial);
+    }
+    if (osdServer.isRunning()) {
+      osdServer.processPollIo(pfds + osdStart, osdCount, nowMs);
+    }
+    serial.tick(nowMs);
+    if (osdServer.isRunning()) {
+      uint32_t snapSeq = 0;
+      const vmhud_ble::OsdSnapshot &snap = serial.osdSnapshot(nowMs, &snapSeq);
+      osdServer.pushAndFlush(snap, snapSeq);
+    }
+  }
+
+  osdServer.stop();
+  serial.closeSerial();
+  cbClearSplim(nullptr);
+  cbClearOver(nullptr);
+  cbClearNav(nullptr);
+  cbClearLane(nullptr);
+  cbClearNextSplim(nullptr);
+  closeBledLog();
+  closeCanSocket();
+  closeWakeSocket();
+  releaseLock();
+  return 0;
 }
 
 void cbDisconnectAcl(void *ctx) {
@@ -753,6 +938,10 @@ int main(int argc, char **argv) {
   }
   if (argc >= 2 && strcmp(argv[1], "--boot-strike") == 0) {
     return vmhud_ble::runBootStrike(argc, argv);
+  }
+  if (argc >= 2 && strcmp(argv[1], "--serial") == 0) {
+    const char *dev = (argc >= 3 && argv[2][0] != '\0') ? argv[2] : getenv("SPLIM_SERIAL_DEV");
+    return runSerialBridgeMode(dev);
   }
 
   signal(SIGPIPE, SIG_IGN);

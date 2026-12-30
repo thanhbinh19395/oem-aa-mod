@@ -18,6 +18,7 @@
 #include "cph_telemetry.h"
 #include "h50_codec.h"
 #include "mini_deflate.h"
+#include "tpms_state.h"
 
 namespace vmhud_ble {
 
@@ -42,8 +43,9 @@ struct OsdSnapshot {
   uint16_t upcomingSign2DistM = 0;
   uint8_t  navIcon            = 0;
   uint32_t navDistM           = 0;
-  uint8_t  laneCount          = 0;
-  uint8_t  lanes[8]           = {};
+  uint8_t      laneCount          = 0;
+  uint8_t      lanes[8]           = {};
+  TpmsSnapshot tpms{};
 };
 
 inline bool operator==(const OsdSnapshot &a, const OsdSnapshot &b) {
@@ -67,7 +69,8 @@ inline bool operator==(const OsdSnapshot &a, const OsdSnapshot &b) {
     return false;
   }
   const uint8_t n = (a.laneCount > 8u) ? 8u : a.laneCount;
-  return (n == 0u) || (memcmp(a.lanes, b.lanes, n) == 0);
+  if (n != 0u && memcmp(a.lanes, b.lanes, n) != 0) return false;
+  return a.tpms == b.tpms;
 }
 
 inline bool operator!=(const OsdSnapshot &a, const OsdSnapshot &b) {

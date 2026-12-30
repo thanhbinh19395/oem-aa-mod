@@ -13,8 +13,10 @@
 #include "aes128.h"
 #include "ble_gatt_server.h"
 #include "common/vmhud_ipc.h"
+#include "esp32_serial_bridge.h"
 #include "hci_le_transport.h"
 #include "osd_ws_server.h"
+#include "tpms_c33.h"
 #include "vmhud_engine.h"
 
 namespace {
@@ -1984,6 +1986,239 @@ void testOsdWsServerEdgeCases() {
   printf("  [PASS] testOsdWsServerEdgeCases\n");
 }
 
+void testTpmsC33Codec() {
+  vmhud::TpmsStreamFramer framer;
+  std::vector<vmhud::TpmsEvent> events;
+  auto emit = [&](const vmhud::TpmsEvent &e) { events.push_back(e); };
+
+  // 1. Standard 0x08 reading: wheel 1, alarm 0, P=23 (2.30 Bar), T=34 C
+  uint8_t f08[10] = {0xFC, 0x08, 0x00, 0x01, 0x00, 23, 34, 0, 0, 0};
+  f08[9] = vmhud::tpmsXorChecksum(f08, 9);
+  // Feed split across two chunks preceded by junk noise
+  const uint8_t junk[3] = {0xAA, 0xFC, 0xFF};
+  framer.feed(junk, sizeof(junk), emit);
+  framer.feed(f08, 4, emit);
+  assert(events.empty());
+  framer.feed(f08 + 4, 6, emit);
+  assert(events.size() == 1);
+  assert(events[0].kind == vmhud::kTpmsEvtTire);
+  assert(events[0].reading.wheel == 1);
+  assert(events[0].reading.pressureBar100 == 230);
+  assert(events[0].reading.tempC == 34);
+  assert(events[0].reading.alarm == 0);
+
+  // 2. High-precision 0x09 reading: wheel 2, raw=334 (334*100/145 ≈ 230 -> 2.30 Bar), T=41 C
+  uint8_t f09[11] = {0xFC, 0x09, 0x00, 0x02, 0x00, 0x01, 0x4E, 41, 0, 0, 0};
+  f09[10] = vmhud::tpmsXorChecksum(f09, 10);
+  framer.feed(f09, sizeof(f09), emit);
+  assert(events.size() == 2);
+  assert(events[1].reading.wheel == 2);
+  assert(events[1].reading.pressureBar100 == 230);
+  assert(events[1].reading.tempC == 41);
+
+  // 3. Swap command builder & ACK 0x04
+  uint8_t swapCmd[6] = {};
+  assert(vmhud::tpmsBuildTireSwapCmd(1, 1, swapCmd) == 0u);
+  assert(vmhud::tpmsBuildTireSwapCmd(0, 2, swapCmd) == 0u);
+  assert(vmhud::tpmsBuildTireSwapCmd(1, 3, swapCmd) == 6u);
+  assert(swapCmd[0] == 0xFC && swapCmd[1] == 0x04 && swapCmd[2] == 0xE5);
+  framer.feed(swapCmd, sizeof(swapCmd), emit);
+  assert(events.size() == 3);
+  assert(events[2].kind == vmhud::kTpmsEvtAckSwap);
+  assert(events[2].swapW1 == 1 && events[2].swapW2 == 3);
+
+  // 4. Health evaluation thresholds
+  assert(vmhud::tpmsEvaluateHealth(230, 35, 0, 18, 32, 70) == vmhud::kTpmsHealthNormal);
+  assert(vmhud::tpmsEvaluateHealth(170, 35, 0, 18, 32, 70) == vmhud::kTpmsHealthLowPressure);
+  assert(vmhud::tpmsEvaluateHealth(330, 35, 0, 18, 32, 70) == vmhud::kTpmsHealthHighPressure);
+  assert(vmhud::tpmsEvaluateHealth(230, 75, 0, 18, 32, 70) == vmhud::kTpmsHealthHighTemp);
+  assert(vmhud::tpmsEvaluateHealth(230, 35, 4, 18, 32, 70) == vmhud::kTpmsHealthFault);
+
+  // 5. All 4 sensor IDs (0x11)
+  uint8_t f11[19] = {
+      0xFC, 0x11,
+      0x11, 0x22, 0x33, 0x44,
+      0x55, 0x66, 0x77, 0x88,
+      0x99, 0xAA, 0xBB, 0xCC,
+      0xDD, 0xEE, 0xFF, 0x01,
+      0x00,
+  };
+  f11[18] = vmhud::tpmsXorChecksum(f11, 18);
+  framer.feed(f11, sizeof(f11), emit);
+  assert(events.size() == 4);
+  assert(events[3].kind == vmhud::kTpmsEvtAllSensorIds);
+  assert(strcmp(events[3].sensorIds[0], "11223344") == 0);
+  assert(strcmp(events[3].sensorIds[3], "DDEEFF01") == 0);
+
+  printf("  [PASS] testTpmsC33Codec\n");
+}
+
+void testEsp32SerialBridge() {
+  std::vector<std::string> txLines;
+  int splim = 0;
+  bool over = false;
+  int navIcon = 0;
+  uint8_t lanes[8] = {};
+
+  vmhud_ble::Esp32SerialBridge br;
+  vmhud_ble::EngineCallbacks cb;
+  cb.ctx = &txLines;
+  cb.writeSplim = [](void *, int) {};
+  br.setWriteOverride(
+      [](void *ctx, const char *data, size_t len) -> bool {
+        static_cast<std::vector<std::string> *>(ctx)->emplace_back(data, len);
+        return true;
+      },
+      &txLines);
+  struct HudRec {
+    int *splim;
+    bool *over;
+    int *navIcon;
+    uint8_t *lanes;
+  } rec{&splim, &over, &navIcon, lanes};
+  cb.ctx = &rec;
+  cb.writeSplim = [](void *c, int l) { *static_cast<HudRec *>(c)->splim = l; };
+  cb.writeOver = [](void *c) { *static_cast<HudRec *>(c)->over = true; };
+  cb.clearOver = [](void *c) { *static_cast<HudRec *>(c)->over = false; };
+  cb.writeNav = [](void *c, int icon, uint32_t, const char *) { *static_cast<HudRec *>(c)->navIcon = icon; };
+  cb.writeLane = [](void *c, const uint8_t l[8]) { memcpy(static_cast<HudRec *>(c)->lanes, l, 8); };
+  br.setCallbacks(cb);
+
+  br.feedLine("SPLIM 60", 1000);
+  br.feedLine("OVER 1", 1000);
+  br.feedLine("NAV 2 350 Le Loi", 1000);
+  br.feedLine("LANE 49 1 33 0 0 0 0 0", 1000);
+  assert(splim == 60 && over && navIcon == 2 && lanes[1] == 1 && lanes[2] == 33);
+
+  // OSD with speed camera (32=0x20) + residential (18=0x12)
+  br.feedLine("OSD 1 60 48 0 16 0 80 200 32 150 18 300 1 2 350 49,1,33,0,0,0,0,0", 1100);
+  br.setCameraAlertsEnabled(false);
+  auto s1 = br.osdSnapshot(1100);
+  assert(s1.vietmapConnected && s1.postedSpeedLimit == 60 && s1.displaySpeedKmh == 48);
+  assert(s1.upcomingSign1 == 18 && s1.upcomingSign2 == 0);  // camera filtered out
+  assert(s1.laneCount == 3);
+
+  // CAN speed overrides GPS speed
+  br.onCanSpeed(55, 0, 1200);
+  br.setCameraAlertsEnabled(true);
+  auto s2 = br.osdSnapshot(1200);
+  assert(s2.displaySpeedKmh == 55 && !s2.overspeed);
+  assert(s2.upcomingSign1 == 32 && s2.upcomingSign2 == 18);
+
+  // TPMS telemetry + scan + swap ACK
+  br.feedLine("TPMS 1 230 34 0 2 235 35 0 3 165 38 0 1 225 33 0 4|iCar-C33|AA:BB:CC:DD:EE:FF", 1300);
+  br.feedLine("TPMS_DEV 11:22:33:44:55:66 0 -70 TPMS-Weak", 1300);
+  br.feedLine("TPMS_DEV AA:BB:CC:DD:EE:FF 1 -52 iCar-C33", 1300);
+  br.feedLine("TPMS_SWAP_OK 1 3", 1300);
+  auto s3 = br.osdSnapshot(1300);
+  assert(s3.tpms.esp32Connected && s3.tpms.tpmsConnected);
+  assert(s3.tpms.wheels[0].bar100 == 230 && s3.tpms.wheels[2].bar100 == 165);
+  assert(strcmp(s3.tpms.devName, "iCar-C33") == 0);
+  assert(s3.tpms.scanCount == 2);
+  assert(strcmp(s3.tpms.scanList[0].mac, "AA:BB:CC:DD:EE:FF") == 0);  // sorted by RSSI desc
+  assert(s3.tpms.swapSeq == 1 && s3.tpms.lastSwapW1 == 1 && s3.tpms.lastSwapW2 == 3);
+
+  // Command validation & formatting
+  txLines.clear();
+  assert(!br.handleTpmsWsCmd("pair/INVALID/0/x", 1400));
+  assert(!br.handleTpmsWsCmd("swap/2/2", 1400));
+  assert(br.handleTpmsWsCmd("scan/1", 1400));
+  assert(br.handleTpmsWsCmd("pair/AA:BB:CC:DD:EE:FF/1/iCar-C33", 1400));
+  assert(br.handleTpmsWsCmd("swap/1/3", 1400));
+  assert(br.handleTpmsWsCmd("forget", 1400));
+  assert(txLines.size() == 4);
+  assert(txLines[0] == "CMU:TPMS_SCAN 1\n");
+  assert(txLines[1] == "CMU:TPMS_PAIR AA:BB:CC:DD:EE:FF 1 iCar-C33\n");
+  assert(txLines[2] == "CMU:TPMS_SWAP 1 3\n");
+  assert(txLines[3] == "CMU:TPMS_FORGET\n");
+
+  // Serial timeout expires ESP32 & VietMap cleanly
+  br.tick(10000);
+  auto s4 = br.osdSnapshot(10000);
+  assert(!s4.tpms.esp32Connected && !s4.vietmapConnected);
+  printf("  [PASS] testEsp32SerialBridge\n");
+}
+
+void testOsdWsServerTpmsAndLegacyPrefs() {
+  const char *prefsPath = "/tmp/test_vmhud_osd_tpms_prefs";
+  const char *tok = "abcdef0123456789abcdef0123456789";
+  unlink(prefsPath);
+
+  // 1. Legacy prefs file without tpms_* keys keeps TPMS defaults
+  {
+    FILE *f = fopen(prefsPath, "w");
+    assert(f != nullptr);
+    fprintf(f, "mode=2\nx=90\ny=128\nopacity=85\nrev=4\n");
+    fclose(f);
+    vmhud_ble::OsdPrefs lp;
+    assert(vmhud_ble::loadOsdPrefs(prefsPath, lp));
+    assert(lp.mode == 2 && lp.x == 90 && lp.y == 128 && lp.opacity == 85 && lp.rev == 4);
+    assert(lp.tpmsMode == 1 && lp.tpmsUnit == 0 && lp.tpmsMinBar10 == 18 && lp.tpmsMaxBar10 == 32);
+  }
+
+  std::vector<std::string> tpmsCmds;
+  vmhud_ble::OsdWsServer srv;
+  vmhud_ble::OsdPrefs initP;
+  assert(vmhud_ble::loadOsdPrefs(prefsPath, initP));
+  srv.configure(prefsPath, tok, initP, nullptr, &tpmsCmds,
+                [](void *ctx, const char *cmd) {
+                  static_cast<std::vector<std::string> *>(ctx)->emplace_back(cmd);
+                });
+  assert(srv.start("127.0.0.1", 0));
+
+  vmhud_ble::OsdSnapshot snap;
+  snap.tpms.esp32Connected = true;
+  snap.tpms.tpmsConnected = true;
+  snap.tpms.wheels[0].bar100 = 230;
+  snap.tpms.wheels[0].tempC = 34;
+  snprintf(snap.tpms.devName, sizeof(snap.tpms.devName), "iCar\"C33");
+
+  int cfd = tcpConnectLoopback(srv.boundPort());
+  std::string hsReq = std::string("GET /ws/") + tok + " HTTP/1.1\r\n"
+      "Host: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+  assert(send(cfd, hsReq.data(), hsReq.size(), 0) == static_cast<ssize_t>(hsReq.size()));
+  std::string rx;
+  wsPump(srv, cfd, rx, snap, 1);
+  size_t he = rx.find("\r\n\r\n");
+  assert(he != std::string::npos);
+  rx.erase(0, he + 4u);
+
+  uint8_t op = 0;
+  std::string payload;
+  assert(wsPopServerFrame(rx, op, payload));
+  assert(payload.find("\"nm\":\"iCar\\\"C33\"") != std::string::npos);
+  assert(payload.find("[230,34,0,0]") != std::string::npos);
+
+  // 2. tsave updates & persists TPMS prefs; invalid tmin >= tmax rejected
+  const char *tsaveBad = "tsave/2/40/60/1/1/32/28/75/5";
+  wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(tsaveBad), strlen(tsaveBad));
+  wsPump(srv, cfd, rx, snap, 1, 5);
+  assert(srv.prefs().tpmsUnit == 0);
+
+  const char *tsaveOk = "tsave/2/40/60/1/1/19/34/75/6";
+  wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(tsaveOk), strlen(tsaveOk));
+  wsPump(srv, cfd, rx, snap, 1, 5);
+  assert(srv.prefs().tpmsMode == 2 && srv.prefs().tpmsX == 40 && srv.prefs().tpmsY == 60);
+  assert(srv.prefs().tpmsUnit == 1 && srv.prefs().tpmsTemp == 1);
+  assert(srv.prefs().tpmsMinBar10 == 19 && srv.prefs().tpmsMaxBar10 == 34 && srv.prefs().tpmsMaxTempC == 75);
+
+  vmhud_ble::OsdPrefs reloaded;
+  assert(vmhud_ble::loadOsdPrefs(prefsPath, reloaded));
+  assert(reloaded.tpmsMode == 2 && reloaded.tpmsUnit == 1 && reloaded.tpmsMaxTempC == 75);
+
+  // 3. tcmd forwarded cleanly
+  const char *tcmd = "tcmd/scan/1";
+  wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(tcmd), strlen(tcmd));
+  wsPump(srv, cfd, rx, snap, 1, 5);
+  assert(tpmsCmds.size() == 1 && tpmsCmds[0] == "scan/1");
+
+  close(cfd);
+  srv.stop();
+  unlink(prefsPath);
+  printf("  [PASS] testOsdWsServerTpmsAndLegacyPrefs\n");
+}
+
 }  // namespace
 
 int main() {
@@ -2011,6 +2246,9 @@ int main() {
   testSha1AndWsAcceptKey();
   testOsdWsServerLoopback();
   testOsdWsServerEdgeCases();
+  testTpmsC33Codec();
+  testEsp32SerialBridge();
+  testOsdWsServerTpmsAndLegacyPrefs();
   printf("All vmhud_bled tests passed!\n");
   return 0;
 }

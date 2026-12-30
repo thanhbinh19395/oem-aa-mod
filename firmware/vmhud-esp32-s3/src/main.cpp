@@ -14,6 +14,7 @@
 #include "cph_telemetry.h"
 #include "display_ui.h"
 #include "rgb_led.h"
+#include "tpms_client.h"
 
 static constexpr uint8_t  kAdvInstHud           = 0;
 static constexpr uint8_t  kAdvInstWake          = 1;
@@ -169,10 +170,17 @@ static std::atomic<uint32_t> g_lastSplimMs{0};
 
 static std::atomic<bool>     g_cmuConnected{false};
 static std::atomic<bool>     g_cmuDebugEnabled{false};
+static std::atomic<bool>     g_liveActivityEnabled{false};
+static std::atomic<uint8_t>  g_overTol{0};
+static std::atomic<int8_t>   g_canOverState{-1};
 static std::atomic<uint32_t> g_lastCmuRxMs{0};
 static char   g_cmuRxBuf[320];
 static size_t g_cmuRxLen = 0;
 static bool   g_cmuRxDiscard = false;
+
+static TpmsClient            g_tpms;
+static uint32_t              g_lastOsdEmitMs = 0;
+static char                  g_lastOsdLine[160] = {0};
 
 static std::atomic<uint8_t>  g_lastEmittedLimit{0};
 static std::atomic<bool>     g_splimForceEmit{false};
@@ -795,6 +803,9 @@ struct CphCtrlWriteCB : NimBLECharacteristicCallbacks {
     } else if (op == 0x05 && data.size() >= 3) {
       arg = static_cast<uint16_t>(static_cast<uint8_t>(data[1]) |
                                   (static_cast<uint16_t>(static_cast<uint8_t>(data[2])) << 8));
+    } else if (op == 0x06 && data.size() >= 2) {
+      if (!g_liveActivityEnabled.load(std::memory_order_relaxed)) return;
+      arg = static_cast<uint8_t>(data[1]);
     } else if (op != 0x04) {
       return;
     }
@@ -877,6 +888,7 @@ void setup() {
     g_fw       = g_store.getString("fw", g_fw);
     g_protocol = g_store.getString("protocol", g_protocol);
     g_sid      = g_store.getString("sid", g_sid);
+    g_liveActivityEnabled.store(g_store.getBool("live_act", false), std::memory_order_relaxed);
     if (g_name.indexOf("H50") < 0 && g_name.indexOf("h50") < 0) {
       g_name = "VIETMAP-HUD-H50";
       g_store.putString("name", g_name);
@@ -911,6 +923,8 @@ void setup() {
     g_cphWireInit = true;
   }
   cphSvc->start();
+
+  g_tpms.begin(g_store);
 
   applyAdvertising();
   rgbLedUpdate(vmhud::RgbConnState(false, false, false), millis());
@@ -1007,6 +1021,11 @@ static void processCphCommands() {
       if (n > 0 && (size_t)n < sizeof(ack)) {
         serialWriteLine(ack, (size_t)n);
       }
+    } else if (cmd.op == 0x06) {
+      if (g_liveActivityEnabled.load(std::memory_order_relaxed)) {
+        const uint8_t tol = (cmd.arg <= 20u) ? static_cast<uint8_t>(cmd.arg) : 20u;
+        g_overTol.store(tol, std::memory_order_relaxed);
+      }
     }
   }
 }
@@ -1035,6 +1054,43 @@ static void processCmuSerial() {
         const char *msg = g_cmuRxBuf + 4;
         if (strncmp(msg, "HB DBG=", 7) == 0) {
           g_cmuDebugEnabled.store(msg[7] == '1', std::memory_order_relaxed);
+        } else if (strncmp(msg, "LIVEACT ", 8) == 0) {
+          const bool en = (msg[8] == '1');
+          const bool prev = g_liveActivityEnabled.exchange(en, std::memory_order_relaxed);
+          if (en != prev) {
+            if (g_store.begin("vmhud", false)) {
+              g_store.putBool("live_act", en);
+              g_store.end();
+            }
+            if (en) g_cphForceNotify.store(true, std::memory_order_release);
+          }
+        } else if (strncmp(msg, "OVERTOL ", 8) == 0) {
+          long v = strtol(msg + 8, nullptr, 10);
+          if (v < 0) v = 0;
+          if (v > 20) v = 20;
+          g_overTol.store(static_cast<uint8_t>(v), std::memory_order_relaxed);
+        } else if (strncmp(msg, "CANOVER ", 8) == 0) {
+          long v = strtol(msg + 8, nullptr, 10);
+          g_canOverState.store((v < 0) ? -1 : (v > 0 ? 1 : 0), std::memory_order_relaxed);
+        } else if (strncmp(msg, "TPMS_SCAN ", 10) == 0) {
+          if (msg[10] == '1') g_tpms.startScan(12000u);
+          else g_tpms.stopScan();
+        } else if (strncmp(msg, "TPMS_FORGET", 11) == 0) {
+          g_tpms.forget();
+        } else if (strncmp(msg, "TPMS_SWAP ", 10) == 0) {
+          unsigned w1 = 0, w2 = 0;
+          if (sscanf(msg + 10, "%u %u", &w1, &w2) == 2) {
+            g_tpms.requestSwap(static_cast<uint8_t>(w1), static_cast<uint8_t>(w2));
+          }
+        } else if (strncmp(msg, "TPMS_PAIR ", 10) == 0) {
+          char mac[18] = {0};
+          unsigned at = 0;
+          int consumed = 0;
+          if (sscanf(msg + 10, "%17s %u%n", mac, &at, &consumed) >= 1) {
+            const char *nm = msg + 10 + consumed;
+            while (*nm == ' ') ++nm;
+            g_tpms.pair(mac, static_cast<uint8_t>(at ? 1 : 0), nm);
+          }
         } else if (strncmp(msg, "LOGB ", 5) == 0) {
           const uint32_t total = static_cast<uint32_t>(strtoul(msg + 5, nullptr, 10));
           const uint8_t pkt[5] = {
@@ -1325,13 +1381,15 @@ void loop() {
   }
 
   // Publish CarPlay Helper telemetry frame on FFF9 (READ | NOTIFY).
+  const bool liveActEn = g_liveActivityEnabled.load(std::memory_order_relaxed);
   if (g_cph != nullptr) {
+    const bool cphVmActive = liveActEn && vmActive;
     vmhud::CphTelemetryState cphSt{};
-    cphSt.vietmapConnected = vmActive;
+    cphSt.vietmapConnected = cphVmActive;
     cphSt.cmuConnected = g_cmuConnected.load(std::memory_order_relaxed);
     cphSt.cmuDebugEnabled = cphSt.cmuConnected && g_cmuDebugEnabled.load(std::memory_order_relaxed);
 
-    if (vmActive) {
+    if (cphVmActive) {
       cphSt.overspeed = false;
       cphSt.navActive = g_navGuiding;
       cphSt.postedSpeedLimit = (lim >= 5 && lim <= 200) ? lim : 0;
@@ -1377,19 +1435,72 @@ void loop() {
     const bool forceCph = g_cphForceNotify.exchange(false, std::memory_order_acquire);
     if (g_subCph.load(std::memory_order_acquire)) {
       const uint16_t cphH = g_cphConn.load(std::memory_order_acquire);
-      if (cphH != BLE_HS_CONN_HANDLE_NONE &&
-          (forceCph || vmhud::isCphSemanticChange(g_lastCphNotified, cphSt))) {
-        if (g_cph->notify(g_lastCphWire, g_lastCphWireLen, cphH)) {
-          g_lastCphNotified = cphSt;
-        } else if (forceCph) {
-          g_cphForceNotify.store(true, std::memory_order_release);
+      if (cphH != BLE_HS_CONN_HANDLE_NONE) {
+        const bool needTeardown = !liveActEn && g_lastCphNotified.vietmapConnected;
+        const bool needNormal = liveActEn && (forceCph || vmhud::isCphSemanticChange(g_lastCphNotified, cphSt));
+        if (needTeardown || needNormal) {
+          if (g_cph->notify(g_lastCphWire, g_lastCphWireLen, cphH)) {
+            g_lastCphNotified = cphSt;
+          } else if (forceCph && liveActEn) {
+            g_cphForceNotify.store(true, std::memory_order_release);
+          }
         }
       }
     }
   }
 
+  // Emit unified OSD state snapshot line to CMU (independent of iOS Live Activity).
+  {
+    const uint32_t spdRxMs = g_lastSpeedRxMs.load(std::memory_order_relaxed);
+    const int gpsSpd = (vmActive && spdRxMs != 0 && elapsedSince(now, spdRxMs) <= kSpeedStaleMs)
+                           ? static_cast<int>(g_currentSpeed.load(std::memory_order_relaxed))
+                           : -1;
+    const int8_t canOv = g_canOverState.load(std::memory_order_relaxed);
+    const bool effOver = (lim >= 5 && lim <= 200) && (canOv >= 0 ? (canOv != 0) : g_hudOverspeed);
+    const uint8_t upSign = vmActive ? g_upcomingSignCode.load(std::memory_order_acquire) : 0u;
+    const uint16_t upDist = vmActive ? g_upcomingSignDist.load(std::memory_order_relaxed) : 0u;
+    const uint8_t upSign2 = vmActive ? g_upcomingSign2Code.load(std::memory_order_acquire) : 0u;
+    const uint16_t upDist2 = vmActive ? g_upcomingSign2Dist.load(std::memory_order_relaxed) : 0u;
+    const uint8_t nextLim = (vmActive && candNextLim >= 5 && candNextLim <= 200 && candNextLim != lim) ? candNextLim : 0u;
+    const uint16_t nextDist = (nextLim != 0u) ? candNextDist : 0u;
+    char osdLine[160];
+    int on = snprintf(
+        osdLine, sizeof(osdLine),
+        "OSD %u %u %d %u %u %u %u %u %u %u %u %u %u %u %lu %u,%u,%u,%u,%u,%u,%u,%u\n",
+        vmActive ? 1u : 0u,
+        (unsigned)(vmActive ? lim : 0u),
+        gpsSpd,
+        effOver ? 1u : 0u,
+        (unsigned)(vmActive ? g_h50StickySign1.load(std::memory_order_acquire) : 0u),
+        (unsigned)(vmActive ? g_h50StickySign2.load(std::memory_order_acquire) : 0u),
+        (unsigned)nextLim, (unsigned)nextDist,
+        (unsigned)upSign, (unsigned)upDist,
+        (unsigned)upSign2, (unsigned)upDist2,
+        (vmActive && g_navGuiding) ? 1u : 0u,
+        (unsigned)((vmActive && g_navGuiding) ? g_navIcon : 0u),
+        (unsigned long)((vmActive && g_navGuiding) ? g_navDist : 0u),
+        (unsigned)(vmActive && g_laneActive ? g_laneOem[0] : 0u),
+        (unsigned)(vmActive && g_laneActive ? g_laneOem[1] : 0u),
+        (unsigned)(vmActive && g_laneActive ? g_laneOem[2] : 0u),
+        (unsigned)(vmActive && g_laneActive ? g_laneOem[3] : 0u),
+        (unsigned)(vmActive && g_laneActive ? g_laneOem[4] : 0u),
+        (unsigned)(vmActive && g_laneActive ? g_laneOem[5] : 0u),
+        (unsigned)(vmActive && g_laneActive ? g_laneOem[6] : 0u),
+        (unsigned)(vmActive && g_laneActive ? g_laneOem[7] : 0u));
+    if (on > 0 && static_cast<size_t>(on) < sizeof(osdLine)) {
+      if (strcmp(osdLine, g_lastOsdLine) != 0 || elapsedSince(now, g_lastOsdEmitMs) >= kKeepaliveMs) {
+        snprintf(g_lastOsdLine, sizeof(g_lastOsdLine), "%s", osdLine);
+        g_lastOsdEmitMs = now;
+        serialWriteLine(osdLine, static_cast<size_t>(on));
+      }
+    }
+  }
+
+  // Pump iCar C33 TPMS BLE Central client (independent of VietMap connection).
+  g_tpms.tick(now, serialWriteLine);
+
   // Manage Instance 1 non-connectable FFF8 wakeup beacon for CarPlay Helper.
-  const bool wakeSettled = vmActive &&
+  const bool wakeSettled = liveActEn && vmActive &&
                            (elapsedSince(now, g_hudInfoOkMs.load(std::memory_order_relaxed)) >= kWakePostReadyDelayMs);
   const bool shouldWakeAdv = wakeSettled && !g_subCph.load(std::memory_order_acquire);
   if (shouldWakeAdv && !g_wakeAdvRunning) {

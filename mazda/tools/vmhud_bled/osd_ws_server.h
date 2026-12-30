@@ -34,6 +34,15 @@ struct OsdPrefs {
   uint8_t  overTol      = 0;     // 0..20 km/h
   uint8_t  debug        = 0;     // 0 | 1
   uint32_t rev          = 0;     // 0..2147483647
+  // TPMS floating bubble & thresholds
+  uint8_t  tpmsMode     = 1;     // 0=off, 1=always show, 2=alert only
+  uint16_t tpmsX        = 16;    // 0..800 px
+  uint16_t tpmsY        = 24;    // 0..480 px
+  uint8_t  tpmsUnit     = 0;     // 0=PSI, 1=Bar, 2=kPa
+  uint8_t  tpmsTemp     = 0;     // 0=C, 1=F
+  uint8_t  tpmsMinBar10 = 18;    // 12..25 (1.2..2.5 Bar)
+  uint8_t  tpmsMaxBar10 = 32;    // 24..45 (2.4..4.5 Bar)
+  uint8_t  tpmsMaxTempC = 70;    // 50..90 C
 };
 
 inline bool isValidOsdOpacity(uint8_t op) {
@@ -87,7 +96,7 @@ inline bool loadOsdPrefs(const char *path, OsdPrefs &out) {
   if (!path || !path[0]) return false;
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
-  char buf[1024];
+  char buf[1536];
   ssize_t n = read(fd, buf, sizeof(buf) - 1u);
   close(fd);
   if (n <= 0) return false;
@@ -128,9 +137,29 @@ inline bool loadOsdPrefs(const char *path, OsdPrefs &out) {
         out.debug = static_cast<uint8_t>(val); anyParsed = true;
       } else if (strcmp(k, "rev") == 0 && parseUintStrict(v, 2147483647u, val)) {
         out.rev = val; anyParsed = true;
+      } else if (strcmp(k, "tpms_mode") == 0 && parseUintStrict(v, 2u, val)) {
+        out.tpmsMode = static_cast<uint8_t>(val); anyParsed = true;
+      } else if (strcmp(k, "tpms_x") == 0 && parseUintStrict(v, 800u, val)) {
+        out.tpmsX = static_cast<uint16_t>(val); anyParsed = true;
+      } else if (strcmp(k, "tpms_y") == 0 && parseUintStrict(v, 480u, val)) {
+        out.tpmsY = static_cast<uint16_t>(val); anyParsed = true;
+      } else if (strcmp(k, "tpms_unit") == 0 && parseUintStrict(v, 2u, val)) {
+        out.tpmsUnit = static_cast<uint8_t>(val); anyParsed = true;
+      } else if (strcmp(k, "tpms_temp") == 0 && parseUintStrict(v, 1u, val)) {
+        out.tpmsTemp = static_cast<uint8_t>(val); anyParsed = true;
+      } else if (strcmp(k, "tpms_min") == 0 && parseUintStrict(v, 25u, val) && val >= 12u) {
+        out.tpmsMinBar10 = static_cast<uint8_t>(val); anyParsed = true;
+      } else if (strcmp(k, "tpms_max") == 0 && parseUintStrict(v, 45u, val) && val >= 24u) {
+        out.tpmsMaxBar10 = static_cast<uint8_t>(val); anyParsed = true;
+      } else if (strcmp(k, "tpms_tmax") == 0 && parseUintStrict(v, 90u, val) && val >= 50u) {
+        out.tpmsMaxTempC = static_cast<uint8_t>(val); anyParsed = true;
       }
     }
     line = nl ? (nl + 1) : nullptr;
+  }
+  if (out.tpmsMinBar10 >= out.tpmsMaxBar10) {
+    out.tpmsMinBar10 = 18u;
+    out.tpmsMaxBar10 = 32u;
   }
   return anyParsed;
 }
@@ -141,7 +170,7 @@ inline bool saveOsdPrefs(const char *path, const OsdPrefs &prefs) {
   int tn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
   if (tn <= 0 || static_cast<size_t>(tn) >= sizeof(tmpPath)) return false;
 
-  char body[384];
+  char body[512];
   int bn = snprintf(body, sizeof(body),
                     "mode=%u\n"
                     "x=%u\n"
@@ -152,7 +181,15 @@ inline bool saveOsdPrefs(const char *path, const OsdPrefs &prefs) {
                     "live_activity=%u\n"
                     "over_tol=%u\n"
                     "debug=%u\n"
-                    "rev=%u\n",
+                    "rev=%u\n"
+                    "tpms_mode=%u\n"
+                    "tpms_x=%u\n"
+                    "tpms_y=%u\n"
+                    "tpms_unit=%u\n"
+                    "tpms_temp=%u\n"
+                    "tpms_min=%u\n"
+                    "tpms_max=%u\n"
+                    "tpms_tmax=%u\n",
                     static_cast<unsigned>(prefs.mode),
                     static_cast<unsigned>(prefs.x),
                     static_cast<unsigned>(prefs.y),
@@ -162,7 +199,15 @@ inline bool saveOsdPrefs(const char *path, const OsdPrefs &prefs) {
                     static_cast<unsigned>(prefs.liveActivity),
                     static_cast<unsigned>(prefs.overTol),
                     static_cast<unsigned>(prefs.debug),
-                    static_cast<unsigned>(prefs.rev));
+                    static_cast<unsigned>(prefs.rev),
+                    static_cast<unsigned>(prefs.tpmsMode),
+                    static_cast<unsigned>(prefs.tpmsX),
+                    static_cast<unsigned>(prefs.tpmsY),
+                    static_cast<unsigned>(prefs.tpmsUnit),
+                    static_cast<unsigned>(prefs.tpmsTemp),
+                    static_cast<unsigned>(prefs.tpmsMinBar10),
+                    static_cast<unsigned>(prefs.tpmsMaxBar10),
+                    static_cast<unsigned>(prefs.tpmsMaxTempC));
   if (bn <= 0 || static_cast<size_t>(bn) >= sizeof(body)) return false;
 
   int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
@@ -323,10 +368,11 @@ class OsdWsServer {
  public:
   static constexpr size_t   kMaxClients      = 4u;
   static constexpr size_t   kRxCap           = 2048u;
-  static constexpr size_t   kTxCap           = 2048u;
+  static constexpr size_t   kTxCap           = 4096u;
   static constexpr uint64_t kHandshakeIdleMs = 2000ull;
 
   using PrefsChangedFn = void (*)(void *ctx, const OsdPrefs &prev, const OsdPrefs &next);
+  using TpmsCmdFn      = void (*)(void *ctx, const char *cmd);
 
   OsdWsServer() {
     memset(token_, 0, sizeof(token_));
@@ -342,7 +388,8 @@ class OsdWsServer {
                  const char *token,
                  const OsdPrefs &initialPrefs,
                  PrefsChangedFn onChanged = nullptr,
-                 void *cbCtx = nullptr) {
+                 void *cbCtx = nullptr,
+                 TpmsCmdFn onTpmsCmd = nullptr) {
     snprintf(prefsPath_, sizeof(prefsPath_), "%s", prefsPath ? prefsPath : "");
     if (isValidOsdToken(token)) {
       memcpy(token_, token, 33u);
@@ -352,6 +399,7 @@ class OsdWsServer {
     prefs_ = initialPrefs;
     onChanged_ = onChanged;
     cbCtx_ = cbCtx;
+    onTpmsCmd_ = onTpmsCmd;
     ++prefsSeq_;
     if (prefsSeq_ == 0u) prefsSeq_ = 1u;
   }
@@ -490,7 +538,7 @@ class OsdWsServer {
 
     // 3. Push latest state to any upgraded client whose lastSentSeq differs.
     const uint32_t cseq = combinedSeq(snapSeq);
-    char json[1024];
+    char json[2048];
     bool jsonBuilt = false;
     size_t jsonLen = 0;
     for (size_t i = 0; i < kMaxClients; ++i) {
@@ -684,6 +732,26 @@ class OsdWsServer {
     }
   }
 
+  static size_t appendJsonEscaped(char *out, size_t cap, size_t pos, const char *s) {
+    if (pos + 2u >= cap) return pos;
+    out[pos++] = '"';
+    if (s) {
+      for (size_t i = 0; s[i] != '\0' && pos + 3u < cap; ++i) {
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c == '"' || c == '\\') {
+          if (pos + 4u >= cap) break;
+          out[pos++] = '\\';
+          out[pos++] = static_cast<char>(c);
+        } else if (c >= 0x20u && c != 0x7Fu) {
+          out[pos++] = static_cast<char>(c);
+        }
+      }
+    }
+    out[pos++] = '"';
+    out[pos] = '\0';
+    return pos;
+  }
+
   size_t buildStateJson(char *out, size_t cap, const OsdSnapshot &snap, uint32_t cseq) const {
     char lanesBuf[64];
     size_t lpos = 0;
@@ -697,6 +765,33 @@ class OsdWsServer {
     }
     lanesBuf[lpos++] = ']';
     lanesBuf[lpos] = '\0';
+
+    char nameEsc[80];
+    nameEsc[0] = '\0';
+    appendJsonEscaped(nameEsc, sizeof(nameEsc), 0u, snap.tpms.devName);
+    char macEsc[40];
+    macEsc[0] = '\0';
+    appendJsonEscaped(macEsc, sizeof(macEsc), 0u, snap.tpms.devMac);
+
+    char scanBuf[512];
+    size_t spos = 0;
+    scanBuf[spos++] = '[';
+    const uint8_t sc = (snap.tpms.scanCount > TpmsSnapshot::kMaxScanItems)
+                           ? static_cast<uint8_t>(TpmsSnapshot::kMaxScanItems)
+                           : snap.tpms.scanCount;
+    for (uint8_t k = 0; k < sc && spos + 96u < sizeof(scanBuf); ++k) {
+      if (k > 0) scanBuf[spos++] = ',';
+      const TpmsScanItem &it = snap.tpms.scanList[k];
+      scanBuf[spos++] = '[';
+      spos = appendJsonEscaped(scanBuf, sizeof(scanBuf), spos, it.mac);
+      int w = snprintf(scanBuf + spos, sizeof(scanBuf) - spos, ",%u,%d,",
+                       static_cast<unsigned>(it.addrType), static_cast<int>(it.rssi));
+      if (w > 0) spos += static_cast<size_t>(w);
+      spos = appendJsonEscaped(scanBuf, sizeof(scanBuf), spos, it.name);
+      if (spos + 2u < sizeof(scanBuf)) scanBuf[spos++] = ']';
+    }
+    scanBuf[spos++] = ']';
+    scanBuf[spos] = '\0';
 
     int n = snprintf(out, cap,
                      "{"
@@ -718,7 +813,12 @@ class OsdWsServer {
                      "\"ndi\":%u,"
                      "\"ln\":%s,"
                      "\"p\":{\"m\":%u,\"x\":%u,\"y\":%u,\"op\":%u,\"sp\":%u,"
-                     "\"cam\":%u,\"la\":%u,\"tol\":%u,\"dbg\":%u,\"rev\":%u}"
+                     "\"cam\":%u,\"la\":%u,\"tol\":%u,\"dbg\":%u,\"rev\":%u},"
+                     "\"tp\":{\"tm\":%u,\"tx\":%u,\"ty\":%u,\"tu\":%u,\"tt\":%u,"
+                     "\"tmin\":%u,\"tmax\":%u,\"ttmax\":%u},"
+                     "\"t\":{\"e\":%u,\"c\":%u,\"sc\":%u,\"nm\":%s,\"mac\":%s,\"sw\":%u,"
+                     "\"w\":[[%d,%d,%u,%u],[%d,%d,%u,%u],[%d,%d,%u,%u],[%d,%d,%u,%u]],"
+                     "\"sd\":%s}"
                      "}",
                      cseq,
                      snap.vietmapConnected ? 1u : 0u,
@@ -746,12 +846,101 @@ class OsdWsServer {
                      static_cast<unsigned>(prefs_.liveActivity),
                      static_cast<unsigned>(prefs_.overTol),
                      static_cast<unsigned>(prefs_.debug),
-                     static_cast<unsigned>(prefs_.rev));
+                     static_cast<unsigned>(prefs_.rev),
+                     static_cast<unsigned>(prefs_.tpmsMode),
+                     static_cast<unsigned>(prefs_.tpmsX),
+                     static_cast<unsigned>(prefs_.tpmsY),
+                     static_cast<unsigned>(prefs_.tpmsUnit),
+                     static_cast<unsigned>(prefs_.tpmsTemp),
+                     static_cast<unsigned>(prefs_.tpmsMinBar10),
+                     static_cast<unsigned>(prefs_.tpmsMaxBar10),
+                     static_cast<unsigned>(prefs_.tpmsMaxTempC),
+                     snap.tpms.esp32Connected ? 1u : 0u,
+                     snap.tpms.tpmsConnected ? 1u : 0u,
+                     snap.tpms.scanning ? 1u : 0u,
+                     nameEsc,
+                     macEsc,
+                     snap.tpms.swapSeq,
+                     static_cast<int>(snap.tpms.wheels[0].bar100), static_cast<int>(snap.tpms.wheels[0].tempC),
+                     static_cast<unsigned>(snap.tpms.wheels[0].alarm), static_cast<unsigned>(snap.tpms.wheels[0].ageS),
+                     static_cast<int>(snap.tpms.wheels[1].bar100), static_cast<int>(snap.tpms.wheels[1].tempC),
+                     static_cast<unsigned>(snap.tpms.wheels[1].alarm), static_cast<unsigned>(snap.tpms.wheels[1].ageS),
+                     static_cast<int>(snap.tpms.wheels[2].bar100), static_cast<int>(snap.tpms.wheels[2].tempC),
+                     static_cast<unsigned>(snap.tpms.wheels[2].alarm), static_cast<unsigned>(snap.tpms.wheels[2].ageS),
+                     static_cast<int>(snap.tpms.wheels[3].bar100), static_cast<int>(snap.tpms.wheels[3].tempC),
+                     static_cast<unsigned>(snap.tpms.wheels[3].alarm), static_cast<unsigned>(snap.tpms.wheels[3].ageS),
+                     scanBuf);
     if (n <= 0) return 0;
     return (static_cast<size_t>(n) < cap) ? static_cast<size_t>(n) : (cap - 1u);
   }
 
   void handleSaveText(const char *text) {
+    if (strncmp(text, "tcmd/", 5) == 0) {
+      if (onTpmsCmd_) {
+        char cmd[128];
+        size_t o = 0;
+        for (const char *s = text + 5; *s && o + 1u < sizeof(cmd); ++s) {
+          unsigned char c = static_cast<unsigned char>(*s);
+          if (c < 0x20u || c == 0x7Fu || c == '|') continue;
+          cmd[o++] = static_cast<char>(c);
+        }
+        cmd[o] = '\0';
+        if (o > 0u) onTpmsCmd_(cbCtx_, cmd);
+      }
+      return;
+    }
+
+    if (strncmp(text, "tsave/", 6) == 0) {
+      char copy[256];
+      snprintf(copy, sizeof(copy), "%s", text + 6);
+      const char *parts[9];
+      size_t nparts = 0;
+      char *cur = copy;
+      while (cur && nparts < 9u) {
+        parts[nparts++] = cur;
+        char *next = strchr(cur, '/');
+        if (!next) break;
+        *next = '\0';
+        cur = next + 1;
+        if (nparts == 9u) return;
+      }
+      if (nparts != 9u) return;
+      uint32_t vTm = 0, vTx = 0, vTy = 0, vTu = 0, vTt = 0;
+      uint32_t vTmin = 0, vTmax = 0, vTtmax = 0, vRev = 0;
+      if (!parseUintStrict(parts[0], 2u, vTm) ||
+          !parseUintStrict(parts[1], 800u, vTx) ||
+          !parseUintStrict(parts[2], 480u, vTy) ||
+          !parseUintStrict(parts[3], 2u, vTu) ||
+          !parseUintStrict(parts[4], 1u, vTt) ||
+          !parseUintStrict(parts[5], 25u, vTmin) || vTmin < 12u ||
+          !parseUintStrict(parts[6], 45u, vTmax) || vTmax < 24u ||
+          vTmin >= vTmax ||
+          !parseUintStrict(parts[7], 90u, vTtmax) || vTtmax < 50u ||
+          !parseUintStrict(parts[8], 2147483647u, vRev)) {
+        return;
+      }
+      const OsdPrefs prev = prefs_;
+      prefs_.tpmsMode = static_cast<uint8_t>(vTm);
+      prefs_.tpmsX = static_cast<uint16_t>(vTx);
+      prefs_.tpmsY = static_cast<uint16_t>(vTy);
+      prefs_.tpmsUnit = static_cast<uint8_t>(vTu);
+      prefs_.tpmsTemp = static_cast<uint8_t>(vTt);
+      prefs_.tpmsMinBar10 = static_cast<uint8_t>(vTmin);
+      prefs_.tpmsMaxBar10 = static_cast<uint8_t>(vTmax);
+      prefs_.tpmsMaxTempC = static_cast<uint8_t>(vTtmax);
+      prefs_.rev = vRev;
+      if (prefsPath_[0] != '\0' && !saveOsdPrefs(prefsPath_, prefs_)) {
+        prefs_ = prev;
+        return;
+      }
+      ++prefsSeq_;
+      if (prefsSeq_ == 0u) prefsSeq_ = 1u;
+      if (onChanged_) {
+        onChanged_(cbCtx_, prev, prefs_);
+      }
+      return;
+    }
+
     if (strncmp(text, "save/", 5) != 0) return;
     char copy[256];
     snprintf(copy, sizeof(copy), "%s", text + 5);
@@ -1015,6 +1204,7 @@ class OsdWsServer {
   uint32_t       prefsSeq_  = 1u;
   PrefsChangedFn onChanged_ = nullptr;
   void          *cbCtx_     = nullptr;
+  TpmsCmdFn      onTpmsCmd_ = nullptr;
   Client         clients_[kMaxClients];
 };
 

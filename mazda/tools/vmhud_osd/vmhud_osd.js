@@ -12,6 +12,11 @@
     var MODE_NAMES = ['T\u1eaft', 'Ki\u1ec3u 1', 'Ki\u1ec3u 2', 'Ki\u1ec3u 3', 'Ki\u1ec3u 4', 'Ki\u1ec3u 5'];
     var OP_LEVELS = [100, 85, 70, 50];
     var TOL_LEVELS = [0, 2, 3, 5, 10];
+    var TPMS_MODES = ['T\u1eaft', 'Lu\u00f4n hi\u1ec7n', 'C\u1ea3nh b\u00e1o'];
+    var TPMS_UNITS = ['PSI', 'Bar', 'kPa'];
+    var TPMS_TEMPS = ['\u00b0C', '\u00b0F'];
+    var WHEEL_CODES = ['FL', 'FR', 'RL', 'RR'];
+    var WHEEL_NAMES = ['Tr\u01b0\u1edbc Tr\u00e1i', 'Tr\u01b0\u1edbc Ph\u1ea3i', 'Sau Tr\u00e1i', 'Sau Ph\u1ea3i'];
 
     var prefs = {
         m: 1,
@@ -24,6 +29,39 @@
         tol: 0,
         dbg: 0,
         rev: 0
+    };
+
+    var tpmsPrefs = {
+        tm: 1,
+        tx: 16,
+        ty: 24,
+        tu: 0,
+        tt: 0,
+        tmin: 18,
+        tmax: 32,
+        ttmax: 70
+    };
+
+    var tpmsState = {
+        e: 0,
+        c: 0,
+        sc: 0,
+        nm: '',
+        mac: '',
+        sw: 0,
+        w: [[-1, -128, 0, 0], [-1, -128, 0, 0], [-1, -128, 0, 0], [-1, -128, 0, 0]],
+        sd: []
+    };
+
+    var TPMS_PREVIEW_STATE = {
+        e: 1,
+        c: 1,
+        sc: 0,
+        nm: 'C33-Demo',
+        mac: '00:11:22:33:44:55',
+        sw: 0,
+        w: [[230, 34, 0, 2], [235, 35, 0, 2], [165, 38, 0, 2], [230, 34, 0, 2]],
+        sd: []
     };
 
     var liveState = {
@@ -66,6 +104,7 @@
 
     var ready = false;
     var pending = false;
+    var tpmsPending = false;
     var ws = null;
     var reconnectTimer = null;
     var uiTimer = null;
@@ -77,15 +116,47 @@
     var drawnY = -9999;
     var drawnOp = -1;
 
+    var tpmsEl = null;
+    var tpmsKey = '';
+    var tpmsDrawnX = -9999;
+    var tpmsDrawnY = -9999;
+    var tpmsDrawnOp = -1;
+
     var panelEl = null;
     var doneBarEl = null;
     var statusEl = null;
+    var tabVmEl = null;
+    var tabTpmsEl = null;
+    var tabVmBtn = null;
+    var tabTpmsBtn = null;
+    var previewBtnRef = null;
+    var backBtnRef = null;
+    var activeTab = 0; // 0 = VietMap, 1 = TPMS
     var focusIdx = 0;
     var controls = [];
+    var vmControls = [];
+    var tpmsControls = [];
     var modeBtns = [];
     var opBtns = [];
     var tolBtns = [];
     var toggleBtns = [];
+
+    var wheelCards = [];
+    var tmBtns = [];
+    var tuBtns = [];
+    var ttBtns = [];
+    var thrValEls = [];
+    var scanBtnRef = null;
+    var swapBtnRef = null;
+    var forgetBtnRef = null;
+    var scanListEl = null;
+    var scanBtns = [];
+    var scanKey = '';
+    var swapMode = false;
+    var swapFirst = -1;
+    var lastSwapSeq = 0;
+    var swapNotice = '';
+    var swapNoticeUntil = 0;
 
     var panelOpen = false;
     var previewMode = false;
@@ -319,7 +390,37 @@
             '.vmp-tbtn-r{margin-right:0}',
             '.vmp-on{border-color:#78cdc0!important;background:#1f4a42!important}',
             '.vmp-focus{outline:2px solid #e6f7ff}',
-            '.vmp-status{font-size:14px;color:#b2c9d8;margin-top:4px;min-height:18px}'
+            '.vmp-status{font-size:14px;color:#b2c9d8;margin-top:4px;min-height:18px}',
+            '.vmp-tab{box-sizing:border-box;background:#1b2c3a;color:#9fc0d6;border:2px solid #355066;border-radius:8px;font:bold 15px Arial,sans-serif;padding:5px 12px;margin-left:8px;cursor:pointer;vertical-align:middle}',
+            '.vmp-tab-on{color:#fff!important;border-color:#78cdc0!important;background:#1f4a42!important}',
+            '#vmhud-tpms{position:absolute;top:0;left:0;z-index:99989;pointer-events:auto;cursor:move;-webkit-user-select:none;user-select:none;touch-action:none;font-family:Arial,sans-serif;display:none}',
+            '.vmt-card{background:rgba(16,22,32,0.90);border:1px solid rgba(255,255,255,0.24);border-radius:12px;padding:4px;box-sizing:border-box;white-space:nowrap}',
+            '.vmt-row{white-space:nowrap;margin-bottom:3px}',
+            '.vmt-row-last{margin-bottom:0}',
+            '.vmt-w{display:inline-block;width:62px;padding:3px 4px;margin-right:3px;border-radius:8px;background:rgba(255,255,255,0.10);color:#fff;text-align:center;box-sizing:border-box;vertical-align:top}',
+            '.vmt-w-r{margin-right:0}',
+            '.vmt-w-warn{background:rgba(234,146,12,0.92)!important;color:#111!important}',
+            '.vmt-w-dang{background:rgba(220,38,38,0.94)!important;color:#fff!important}',
+            '.vmt-w-stale{opacity:0.55}',
+            '.vmt-p{display:block;font-size:15px;font-weight:bold;line-height:17px}',
+            '.vmt-t{display:block;font-size:11px;line-height:13px;opacity:0.9}',
+            '.vmt-wgrid{margin-bottom:6px;white-space:nowrap}',
+            '.vmt-big{display:inline-block;width:181px;height:74px;padding:6px 8px;margin-right:9px;background:#1b2c3a;color:#edf4f8;border:2px solid #456076;border-radius:10px;text-align:center;box-sizing:border-box;cursor:pointer;vertical-align:top}',
+            '.vmt-big-last{margin-right:0}',
+            '.vmt-big-sel{border-color:#facc15!important;background:#3a3518!important}',
+            '.vmt-big-warn{border-color:#f59e0b!important;background:#44300e!important}',
+            '.vmt-big-dang{border-color:#ef4444!important;background:#4b1b1b!important}',
+            '.vmt-bttl{display:block;font-size:12px;color:#9fc0d6;margin-bottom:2px}',
+            '.vmt-bp{display:block;font-size:21px;font-weight:bold;line-height:24px}',
+            '.vmt-bt{display:block;font-size:12px;color:#d6e4f2}',
+            '.vmt-srow{white-space:nowrap;margin-bottom:6px}',
+            '.vmt-sm{box-sizing:border-box;background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:8px;font:bold 13px Arial,sans-serif;height:34px;padding:0 9px;margin-right:5px;cursor:pointer;vertical-align:middle}',
+            '.vmt-tbox{display:inline-block;margin-right:10px;vertical-align:middle;white-space:nowrap}',
+            '.vmt-tlbl{display:inline-block;font-size:12px;color:#9fc0d6;margin-right:4px;vertical-align:middle}',
+            '.vmt-tval{display:inline-block;font-size:13px;font-weight:bold;color:#fff;min-width:34px;text-align:center;vertical-align:middle}',
+            '.vmt-step{box-sizing:border-box;background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:6px;font:bold 14px Arial,sans-serif;width:28px;height:30px;padding:0;cursor:pointer;vertical-align:middle}',
+            '.vmt-scan{margin-top:4px;min-height:36px;white-space:nowrap}',
+            '.vmt-dev{box-sizing:border-box;background:#1b2c3a;color:#edf4f8;border:2px solid #456076;border-radius:7px;font:bold 12px Arial,sans-serif;height:32px;padding:0 8px;margin-right:6px;cursor:pointer}'
         ].join('\n');
     }
 
@@ -501,14 +602,149 @@
         }
     }
 
+    function fmtPressure(bar100) {
+        if (typeof bar100 !== 'number' || bar100 < 0) { return '--'; }
+        if (tpmsPrefs.tu === 1) {
+            return (Math.round(bar100 / 10) / 10).toFixed(1);
+        }
+        if (tpmsPrefs.tu === 2) {
+            return String(Math.round(bar100));
+        }
+        return (Math.round(bar100 * 1.45) / 10).toFixed(1);
+    }
+
+    function fmtTemp(tempC) {
+        if (typeof tempC !== 'number' || tempC <= -128) { return '--'; }
+        if (tpmsPrefs.tt === 1) {
+            return Math.round(tempC * 1.8 + 32) + '\u00b0F';
+        }
+        return tempC + '\u00b0C';
+    }
+
+    function wheelHealth(w) {
+        var p = w[0], t = w[1], a = w[2];
+        if (a === 4) { return 2; } // danger: sensor fault
+        if (p > 0 && p < tpmsPrefs.tmin * 10) { return 1; } // warning: low
+        if (p > 0 && p > tpmsPrefs.tmax * 10) { return 1; } // warning: high
+        if (t > -128 && t > tpmsPrefs.ttmax) { return 2; }  // danger: high temp
+        return 0;
+    }
+
+    function wheelHealthText(w) {
+        var p = w[0], t = w[1], a = w[2];
+        if (a === 4) { return 'L\u1ed7i c\u1ea3m bi\u1ebfn'; }
+        if (p < 0) { return 'Ch\u1edd t\u00edn hi\u1ec7u'; }
+        if (p > 0 && p < tpmsPrefs.tmin * 10) { return '\u00c1p su\u1ea5t th\u1ea5p'; }
+        if (p > 0 && p > tpmsPrefs.tmax * 10) { return '\u00c1p su\u1ea5t cao'; }
+        if (t > -128 && t > tpmsPrefs.ttmax) { return 'Nhi\u1ec7t \u0111\u1ed9 cao'; }
+        return fmtTemp(t);
+    }
+
+    function tpmsHasAnyWheel(st) {
+        var i;
+        for (i = 0; i < 4; ++i) {
+            if (st.w[i] && (st.w[i][0] >= 0 || st.w[i][2] === 4)) { return true; }
+        }
+        return false;
+    }
+
+    function tpmsHasAbnormal(st) {
+        var i;
+        for (i = 0; i < 4; ++i) {
+            if (st.w[i] && wheelHealth(st.w[i]) > 0) { return true; }
+        }
+        return false;
+    }
+
+    function ensureTpmsBubble() {
+        if (tpmsEl) { return; }
+        ensureCss();
+        tpmsEl = el('div', '', null, document.body);
+        tpmsEl.id = 'vmhud-tpms';
+        tpmsEl.style.display = 'none';
+        tpmsEl.addEventListener('touchstart', function (e) { dragStartFor(e, 'tpms'); }, false);
+        tpmsEl.addEventListener('mousedown', function (e) { dragStartFor(e, 'tpms'); }, false);
+    }
+
+    function placeTpmsBubble(left, top) {
+        if (tpmsDrawnX === left && tpmsDrawnY === top) { return; }
+        tpmsDrawnX = left;
+        tpmsDrawnY = top;
+        tpmsEl.style.left = left + 'px';
+        tpmsEl.style.top = top + 'px';
+    }
+
+    function buildTpmsContent(st) {
+        while (tpmsEl.firstChild) { tpmsEl.removeChild(tpmsEl.firstChild); }
+        var card = el('div', 'vmt-card', null, tpmsEl);
+        var r;
+        for (r = 0; r < 2; ++r) {
+            var row = el('div', 'vmt-row' + (r === 1 ? ' vmt-row-last' : ''), null, card);
+            var c;
+            for (c = 0; c < 2; ++c) {
+                var idx = r * 2 + c;
+                var w = st.w[idx] || [-1, -128, 0, 0];
+                var h = wheelHealth(w);
+                var cls = 'vmt-w' + (c === 1 ? ' vmt-w-r' : '');
+                if (h === 1) { cls += ' vmt-w-warn'; }
+                else if (h === 2) { cls += ' vmt-w-dang'; }
+                if (w[0] >= 0 && w[3] > 90) { cls += ' vmt-w-stale'; }
+                var box = el('div', cls, null, row);
+                el('span', 'vmt-p', w[2] === 4 ? 'ERR' : fmtPressure(w[0]), box);
+                el('span', 'vmt-t', w[0] >= 0 ? fmtTemp(w[1]) : WHEEL_CODES[idx], box);
+            }
+        }
+    }
+
+    function updateTpmsBubble() {
+        var isCam = isCameraCtx(currentApp()) || isCameraCtx(currentCtx());
+        var active = false;
+        var st = tpmsState;
+        if (previewMode) {
+            active = true;
+            st = TPMS_PREVIEW_STATE;
+        } else if (!panelOpen && !isCam && ready && tpmsState.e &&
+                   (tpmsState.c || tpmsHasAnyWheel(tpmsState))) {
+            if (tpmsPrefs.tm === 1) { active = true; }
+            else if (tpmsPrefs.tm === 2 && tpmsHasAbnormal(tpmsState)) { active = true; }
+        }
+        if (!active || isCam) {
+            if (tpmsEl) { tpmsEl.style.display = 'none'; }
+            if (drag && drag.kind === 'tpms') { drag = null; trackDrag(false); }
+            return;
+        }
+        if (drag && drag.kind === 'tpms') { return; }
+
+        ensureTpmsBubble();
+        var key = [
+            tpmsPrefs.tu, tpmsPrefs.tt, tpmsPrefs.tmin, tpmsPrefs.tmax, tpmsPrefs.ttmax,
+            st.w[0].join(','), st.w[1].join(','), st.w[2].join(','), st.w[3].join(',')
+        ].join('|');
+        if (key !== tpmsKey) {
+            tpmsKey = key;
+            buildTpmsContent(st);
+        }
+        if (tpmsDrawnOp !== prefs.op) {
+            tpmsDrawnOp = prefs.op;
+            tpmsEl.style.opacity = String(prefs.op / 100);
+        }
+        if (tpmsEl.style.display === 'none') {
+            tpmsEl.style.display = 'block';
+        }
+        placeTpmsBubble(
+            clamp(tpmsPrefs.tx, maxPos(tpmsEl.offsetWidth, 'innerWidth', 800)),
+            clamp(tpmsPrefs.ty, maxPos(tpmsEl.offsetHeight, 'innerHeight', 480))
+        );
+    }
+
     function ensureBubble() {
         if (bubbleEl) { return; }
         ensureCss();
         bubbleEl = el('div', '', null, document.body);
         bubbleEl.id = 'vmhud-osd';
         bubbleEl.style.display = 'none';
-        bubbleEl.addEventListener('touchstart', dragStart, false);
-        bubbleEl.addEventListener('mousedown', dragStart, false);
+        bubbleEl.addEventListener('touchstart', function (e) { dragStartFor(e, 'vm'); }, false);
+        bubbleEl.addEventListener('mousedown', function (e) { dragStartFor(e, 'vm'); }, false);
     }
 
     function updateBubble() {
@@ -538,10 +774,14 @@
 
         if (!active || isCam) {
             if (bubbleEl) { bubbleEl.style.display = 'none'; }
-            if (drag) { drag = null; trackDrag(false); }
+            if (drag && drag.kind === 'vm') { drag = null; trackDrag(false); }
+            updateTpmsBubble();
             return;
         }
-        if (drag) { return; }
+        if (drag && drag.kind === 'vm') {
+            updateTpmsBubble();
+            return;
+        }
 
         ensureBubble();
         var key = [
@@ -568,6 +808,7 @@
             clamp(prefs.x, maxPos(bubbleEl.offsetWidth, 'innerWidth', 800)),
             clamp(prefs.y, maxPos(bubbleEl.offsetHeight, 'innerHeight', 480))
         );
+        updateTpmsBubble();
     }
 
     function getPointer(e, id) {
@@ -589,7 +830,7 @@
         document[fn]('mouseup', dragEnd, true);
     }
 
-    function dragStart(e) {
+    function dragStartFor(e, kind) {
         if (drag || (e.touches && e.touches.length !== 1) ||
             (!e.touches && typeof e.button === 'number' && e.button !== 0)) {
             return;
@@ -598,16 +839,20 @@
         if (e.touches) { lastTouchAt = now; }
         else if (now - lastTouchAt < 500) { return; }
         var pt = getPointer(e, null);
-        if (!pt || !bubbleEl) { return; }
+        var node = (kind === 'tpms') ? tpmsEl : bubbleEl;
+        var curX = (kind === 'tpms') ? tpmsDrawnX : drawnX;
+        var curY = (kind === 'tpms') ? tpmsDrawnY : drawnY;
+        if (!pt || !node) { return; }
         drag = {
-            dx: pt.clientX - drawnX,
-            dy: pt.clientY - drawnY,
-            left: drawnX,
-            top: drawnY,
+            kind: kind,
+            dx: pt.clientX - curX,
+            dy: pt.clientY - curY,
+            left: curX,
+            top: curY,
             sx: pt.clientX,
             sy: pt.clientY,
-            maxX: maxPos(bubbleEl.offsetWidth, 'innerWidth', 800),
-            maxY: maxPos(bubbleEl.offsetHeight, 'innerHeight', 480),
+            maxX: maxPos(node.offsetWidth, 'innerWidth', 800),
+            maxY: maxPos(node.offsetHeight, 'innerHeight', 480),
             id: e.touches ? pt.identifier : null,
             moved: false,
             nextPaint: 0
@@ -635,7 +880,8 @@
         var now = new Date().getTime();
         if (drag.moved && now >= drag.nextPaint) {
             drag.nextPaint = now + 16;
-            placeBubble(drag.left, drag.top);
+            if (drag.kind === 'tpms') { placeTpmsBubble(drag.left, drag.top); }
+            else { placeBubble(drag.left, drag.top); }
         }
         e.preventDefault();
         e.stopPropagation();
@@ -647,20 +893,53 @@
         if (!pt && e.type !== 'touchcancel') { return; }
         if (drag.id !== null) { lastTouchAt = new Date().getTime(); }
         var moved = false;
+        var kind = drag.kind;
         if (e.type !== 'touchcancel' && pt) {
             dragUpdate(pt);
             moved = drag.moved;
             if (moved) {
-                prefs.x = drag.left;
-                prefs.y = drag.top;
+                if (kind === 'tpms') {
+                    tpmsPrefs.tx = drag.left;
+                    tpmsPrefs.ty = drag.top;
+                } else {
+                    prefs.x = drag.left;
+                    prefs.y = drag.top;
+                }
             }
         }
         drag = null;
         trackDrag(false);
-        if (moved) { savePrefs(); }
+        if (moved) {
+            if (kind === 'tpms') { saveTpmsPrefs(); }
+            else { savePrefs(); }
+        }
         updateBubble();
         e.preventDefault();
         e.stopPropagation();
+    }
+
+    function sendTpmsSave() {
+        if (!ws || ws.readyState !== 1) { return; }
+        var msg = [
+            'tsave',
+            tpmsPrefs.tm, tpmsPrefs.tx, tpmsPrefs.ty,
+            tpmsPrefs.tu, tpmsPrefs.tt,
+            tpmsPrefs.tmin, tpmsPrefs.tmax, tpmsPrefs.ttmax,
+            prefs.rev
+        ].join('/');
+        try { ws.send(msg); } catch (err) {}
+    }
+
+    function saveTpmsPrefs() {
+        prefs.rev = prefs.rev >= 2147483647 ? 1 : (prefs.rev + 1);
+        tpmsPending = true;
+        updatePanel();
+        sendTpmsSave();
+    }
+
+    function sendTpmsCmd(cmd) {
+        if (!ws || ws.readyState !== 1) { return; }
+        try { ws.send('tcmd/' + cmd); } catch (err) {}
     }
 
     function getToken() {
@@ -728,6 +1007,7 @@
             if (ws !== sock) { return; }
             ready = true;
             if (pending) { sendSave(); }
+            if (tpmsPending) { sendTpmsSave(); }
             updatePanel();
         };
         sock.onmessage = function (e) {
@@ -791,8 +1071,25 @@
             ndi: data.ndi || 0,
             ln: data.ln || []
         };
-        if (data.p && (!pending || data.p.rev === prefs.rev)) {
-            if (!drag) {
+        if (data.t) {
+            tpmsState = {
+                e: data.t.e || 0,
+                c: data.t.c || 0,
+                sc: data.t.sc || 0,
+                nm: data.t.nm || '',
+                mac: data.t.mac || '',
+                sw: data.t.sw || 0,
+                w: data.t.w || [[-1, -128, 0, 0], [-1, -128, 0, 0], [-1, -128, 0, 0], [-1, -128, 0, 0]],
+                sd: data.t.sd || []
+            };
+            if (tpmsState.sw && tpmsState.sw !== lastSwapSeq) {
+                lastSwapSeq = tpmsState.sw;
+                swapNotice = '\u0110\u00e3 \u0111\u1ea3o l\u1ed1p th\u00e0nh c\u00f4ng!';
+                swapNoticeUntil = new Date().getTime() + 4000;
+            }
+        }
+        if (data.p && (!pending && !tpmsPending || data.p.rev === prefs.rev)) {
+            if (!drag || drag.kind !== 'vm') {
                 prefs.x = data.p.x;
                 prefs.y = data.p.y;
             }
@@ -806,8 +1103,46 @@
             prefs.rev = data.p.rev || 0;
             pending = false;
         }
+        if (data.tp && (!tpmsPending || (data.p && data.p.rev === prefs.rev))) {
+            if (!drag || drag.kind !== 'tpms') {
+                tpmsPrefs.tx = data.tp.tx;
+                tpmsPrefs.ty = data.tp.ty;
+            }
+            tpmsPrefs.tm = data.tp.tm;
+            tpmsPrefs.tu = data.tp.tu || 0;
+            tpmsPrefs.tt = data.tp.tt ? 1 : 0;
+            tpmsPrefs.tmin = data.tp.tmin || 18;
+            tpmsPrefs.tmax = data.tp.tmax || 32;
+            tpmsPrefs.ttmax = data.tp.ttmax || 70;
+            tpmsPending = false;
+        }
         updatePanel();
         updateBubble();
+    }
+
+    function rebuildControls() {
+        controls = [];
+        var i;
+        if (activeTab === 0) {
+            for (i = 0; i < vmControls.length; ++i) { controls.push(vmControls[i]); }
+        } else {
+            for (i = 0; i < tpmsControls.length; ++i) { controls.push(tpmsControls[i]); }
+            for (i = 0; i < scanBtns.length; ++i) { controls.push(scanBtns[i]); }
+        }
+        if (tabVmBtn) { controls.push(tabVmBtn); }
+        if (tabTpmsBtn) { controls.push(tabTpmsBtn); }
+        if (previewBtnRef) { controls.push(previewBtnRef); }
+        if (backBtnRef) { controls.push(backBtnRef); }
+        if (focusIdx >= controls.length) { focusIdx = 0; }
+    }
+
+    function switchTab(t) {
+        activeTab = t ? 1 : 0;
+        swapMode = false;
+        swapFirst = -1;
+        focusIdx = 0;
+        rebuildControls();
+        updatePanel();
     }
 
     function buildPanel() {
@@ -817,17 +1152,26 @@
         panelEl.id = 'vmhud-panel';
 
         var hdr = el('div', 'vmp-hdr', null, panelEl);
-        el('h2', '', 'VietMap Overlay', hdr);
-        var hbtns = el('div', 'vmp-hdr-btns', null, hdr);
-        var previewBtn = el('button', 'vmp-btn', 'Xem th\u1eed / K\u00e9o', hbtns);
-        previewBtn.type = 'button';
-        previewBtn.onclick = startPreview;
-        var backBtn = el('button', 'vmp-btn', 'Quay l\u1ea1i', hbtns);
-        backBtn.type = 'button';
-        backBtn.onclick = closePanel;
+        el('h2', '', 'VietMap', hdr);
+        tabVmBtn = el('button', 'vmp-tab', 'VietMap', hdr);
+        tabVmBtn.type = 'button';
+        tabVmBtn.onclick = function () { switchTab(0); };
+        tabTpmsBtn = el('button', 'vmp-tab', '\u00c1p su\u1ea5t l\u1ed1p', hdr);
+        tabTpmsBtn.type = 'button';
+        tabTpmsBtn.onclick = function () { switchTab(1); };
 
-        el('div', 'vmp-lbl', 'B\u1ed1 c\u1ee5c hi\u1ec3n th\u1ecb', panelEl);
-        var mrow = el('div', 'vmp-row', null, panelEl);
+        var hbtns = el('div', 'vmp-hdr-btns', null, hdr);
+        previewBtnRef = el('button', 'vmp-btn', 'Xem th\u1eed / K\u00e9o', hbtns);
+        previewBtnRef.type = 'button';
+        previewBtnRef.onclick = startPreview;
+        backBtnRef = el('button', 'vmp-btn', 'Quay l\u1ea1i', hbtns);
+        backBtnRef.type = 'button';
+        backBtnRef.onclick = closePanel;
+
+        // Tab 0: VietMap settings
+        tabVmEl = el('div', '', null, panelEl);
+        el('div', 'vmp-lbl', 'B\u1ed1 c\u1ee5c hi\u1ec3n th\u1ecb', tabVmEl);
+        var mrow = el('div', 'vmp-row', null, tabVmEl);
         var i;
         for (i = 0; i < MODE_NAMES.length; ++i) {
             (function (m) {
@@ -839,11 +1183,11 @@
                     updateBubble();
                 };
                 modeBtns.push(b);
-                controls.push(b);
+                vmControls.push(b);
             }(i));
         }
 
-        var row2 = el('div', 'vmp-row', null, panelEl);
+        var row2 = el('div', 'vmp-row', null, tabVmEl);
         var halfOp = el('div', 'vmp-half', null, row2);
         el('div', 'vmp-lbl', '\u0110\u1ed9 m\u1edd', halfOp);
         for (i = 0; i < OP_LEVELS.length; ++i) {
@@ -856,7 +1200,7 @@
                     updateBubble();
                 };
                 opBtns.push(b);
-                controls.push(b);
+                vmControls.push(b);
             }(OP_LEVELS[i]));
         }
 
@@ -871,11 +1215,11 @@
                     savePrefs();
                 };
                 tolBtns.push(b);
-                controls.push(b);
+                vmControls.push(b);
             }(TOL_LEVELS[i]));
         }
 
-        var tgrid = el('div', 'vmp-tgrid', null, panelEl);
+        var tgrid = el('div', 'vmp-tgrid', null, tabVmEl);
         var toggles = [
             {key: 'sp', label: 'Hi\u1ec7n t\u1ed1c \u0111\u1ed9 CAN'},
             {key: 'cam', label: 'C\u1ea3nh b\u00e1o Camera'},
@@ -892,12 +1236,149 @@
                     updateBubble();
                 };
                 toggleBtns.push({el: b, cfg: cfg});
-                controls.push(b);
+                vmControls.push(b);
             }(toggles[i], i));
         }
 
-        controls.push(previewBtn);
-        controls.push(backBtn);
+        // Tab 1: TPMS iCar C33
+        tabTpmsEl = el('div', '', null, panelEl);
+        tabTpmsEl.style.display = 'none';
+
+        var wgrid = el('div', 'vmt-wgrid', null, tabTpmsEl);
+        for (i = 0; i < 4; ++i) {
+            (function (idx) {
+                var card = el('div', 'vmt-big' + (idx === 3 ? ' vmt-big-last' : ''), null, wgrid);
+                var ttl = el('span', 'vmt-bttl', WHEEL_CODES[idx] + ' \u2022 ' + WHEEL_NAMES[idx], card);
+                var pv = el('span', 'vmt-bp', '--', card);
+                var tv = el('span', 'vmt-bt', '--', card);
+                card.onclick = function () {
+                    if (!swapMode) { return; }
+                    if (swapFirst < 0) {
+                        swapFirst = idx;
+                    } else if (swapFirst === idx) {
+                        swapFirst = -1;
+                    } else {
+                        sendTpmsCmd('swap/' + (swapFirst + 1) + '/' + (idx + 1));
+                        swapNotice = '\u0110ang g\u1eedi l\u1ec7nh \u0111\u1ea3o l\u1ed1p ' + WHEEL_CODES[swapFirst] + ' \u2194 ' + WHEEL_CODES[idx] + '...';
+                        swapNoticeUntil = new Date().getTime() + 4000;
+                        swapMode = false;
+                        swapFirst = -1;
+                    }
+                    updatePanel();
+                };
+                wheelCards.push({el: card, ttl: ttl, pv: pv, tv: tv});
+                tpmsControls.push(card);
+            }(i));
+        }
+
+        var srow1 = el('div', 'vmt-srow', null, tabTpmsEl);
+        for (i = 0; i < TPMS_MODES.length; ++i) {
+            (function (m) {
+                var b = el('button', 'vmt-sm', TPMS_MODES[m], srow1);
+                b.type = 'button';
+                b.onclick = function () {
+                    tpmsPrefs.tm = m;
+                    saveTpmsPrefs();
+                    updateTpmsBubble();
+                };
+                tmBtns.push(b);
+                tpmsControls.push(b);
+            }(i));
+        }
+        el('span', 'vmt-tlbl', '  ', srow1);
+        for (i = 0; i < TPMS_UNITS.length; ++i) {
+            (function (u) {
+                var b = el('button', 'vmt-sm', TPMS_UNITS[u], srow1);
+                b.type = 'button';
+                b.onclick = function () {
+                    tpmsPrefs.tu = u;
+                    saveTpmsPrefs();
+                    updateTpmsBubble();
+                };
+                tuBtns.push(b);
+                tpmsControls.push(b);
+            }(i));
+        }
+        for (i = 0; i < TPMS_TEMPS.length; ++i) {
+            (function (tt) {
+                var b = el('button', 'vmt-sm', TPMS_TEMPS[tt], srow1);
+                b.type = 'button';
+                b.onclick = function () {
+                    tpmsPrefs.tt = tt;
+                    saveTpmsPrefs();
+                    updateTpmsBubble();
+                };
+                ttBtns.push(b);
+                tpmsControls.push(b);
+            }(i));
+        }
+
+        var srow2 = el('div', 'vmt-srow', null, tabTpmsEl);
+        var thDefs = [
+            {lbl: 'Min', key: 'tmin', min: 12, max: 25, step: 1},
+            {lbl: 'Max', key: 'tmax', min: 24, max: 45, step: 1},
+            {lbl: 'T\u00b0', key: 'ttmax', min: 50, max: 90, step: 5}
+        ];
+        for (i = 0; i < thDefs.length; ++i) {
+            (function (cfg) {
+                var box = el('span', 'vmt-tbox', null, srow2);
+                el('span', 'vmt-tlbl', cfg.lbl, box);
+                var dec = el('button', 'vmt-step', '-', box);
+                dec.type = 'button';
+                var val = el('span', 'vmt-tval', '', box);
+                var inc = el('button', 'vmt-step', '+', box);
+                inc.type = 'button';
+                dec.onclick = function () {
+                    var nv = tpmsPrefs[cfg.key] - cfg.step;
+                    if (cfg.key === 'tmax' && nv <= tpmsPrefs.tmin) { return; }
+                    if (nv < cfg.min) { nv = cfg.min; }
+                    tpmsPrefs[cfg.key] = nv;
+                    saveTpmsPrefs();
+                    updateTpmsBubble();
+                };
+                inc.onclick = function () {
+                    var nv = tpmsPrefs[cfg.key] + cfg.step;
+                    if (cfg.key === 'tmin' && nv >= tpmsPrefs.tmax) { return; }
+                    if (cfg.key === 'tmax' && nv <= tpmsPrefs.tmin) { return; }
+                    if (nv > cfg.max) { nv = cfg.max; }
+                    tpmsPrefs[cfg.key] = nv;
+                    saveTpmsPrefs();
+                    updateTpmsBubble();
+                };
+                thrValEls.push({el: val, cfg: cfg});
+                tpmsControls.push(dec);
+                tpmsControls.push(inc);
+            }(thDefs[i]));
+        }
+
+        var srow3 = el('div', 'vmt-srow', null, tabTpmsEl);
+        scanBtnRef = el('button', 'vmp-btn', 'Qu\u00e9t C33', srow3);
+        scanBtnRef.type = 'button';
+        scanBtnRef.style.marginLeft = '0';
+        scanBtnRef.onclick = function () {
+            sendTpmsCmd(tpmsState.sc ? 'scan/0' : 'scan/1');
+        };
+        swapBtnRef = el('button', 'vmp-btn', '\u0110\u1ea3o l\u1ed1p', srow3);
+        swapBtnRef.type = 'button';
+        swapBtnRef.onclick = function () {
+            swapMode = !swapMode;
+            swapFirst = -1;
+            updatePanel();
+        };
+        forgetBtnRef = el('button', 'vmp-btn', 'Qu\u00ean C33', srow3);
+        forgetBtnRef.type = 'button';
+        forgetBtnRef.onclick = function () {
+            swapMode = false;
+            swapFirst = -1;
+            sendTpmsCmd('forget');
+        };
+        tpmsControls.push(scanBtnRef);
+        tpmsControls.push(swapBtnRef);
+        tpmsControls.push(forgetBtnRef);
+
+        scanListEl = el('div', 'vmt-scan', null, tabTpmsEl);
+
+        rebuildControls();
         statusEl = el('div', 'vmp-status', '', panelEl);
 
         doneBarEl = el('div', '', 'Xong (L\u01b0u v\u1ecb tr\u00ed)', document.body);
@@ -908,6 +1389,11 @@
     function updatePanel() {
         if (!panelEl) { return; }
         var i;
+        tabVmEl.style.display = activeTab === 0 ? 'block' : 'none';
+        tabTpmsEl.style.display = activeTab === 1 ? 'block' : 'none';
+        tabVmBtn.className = 'vmp-tab' + (activeTab === 0 ? ' vmp-tab-on' : '');
+        tabTpmsBtn.className = 'vmp-tab' + (activeTab === 1 ? ' vmp-tab-on' : '');
+
         for (i = 0; i < modeBtns.length; ++i) {
             modeBtns[i].className = 'vmp-opt vmp-mode' + (prefs.m === i ? ' vmp-on' : '');
         }
@@ -923,14 +1409,86 @@
             t.el.textContent = t.cfg.label + ': ' + (on ? 'B\u1eacT' : 'T\u1eaeT');
             t.el.className = 'vmp-tbtn' + (i % 2 === 1 ? ' vmp-tbtn-r' : '') + (on ? ' vmp-on' : '');
         }
-        for (i = 0; i < controls.length; ++i) {
-            var cls = controls[i].className.replace(/\s*vmp-focus/g, '');
-            if (panelOpen && i === focusIdx) { cls += ' vmp-focus'; }
-            controls[i].className = cls;
+
+        // Update TPMS tab controls
+        for (i = 0; i < 4; ++i) {
+            var w = tpmsState.w[i] || [-1, -128, 0, 0];
+            var h = wheelHealth(w);
+            var wc = wheelCards[i];
+            var cls = 'vmt-big' + (i === 3 ? ' vmt-big-last' : '');
+            if (swapMode && swapFirst === i) { cls += ' vmt-big-sel'; }
+            else if (h === 1) { cls += ' vmt-big-warn'; }
+            else if (h === 2) { cls += ' vmt-big-dang'; }
+            wc.el.className = cls;
+            wc.pv.textContent = (w[2] === 4) ? 'ERR' : (fmtPressure(w[0]) + (w[0] >= 0 ? (' ' + TPMS_UNITS[tpmsPrefs.tu]) : ''));
+            wc.tv.textContent = wheelHealthText(w);
         }
+        for (i = 0; i < tmBtns.length; ++i) {
+            tmBtns[i].className = 'vmt-sm' + (tpmsPrefs.tm === i ? ' vmp-on' : '');
+        }
+        for (i = 0; i < tuBtns.length; ++i) {
+            tuBtns[i].className = 'vmt-sm' + (tpmsPrefs.tu === i ? ' vmp-on' : '');
+        }
+        for (i = 0; i < ttBtns.length; ++i) {
+            ttBtns[i].className = 'vmt-sm' + (tpmsPrefs.tt === i ? ' vmp-on' : '');
+        }
+        for (i = 0; i < thrValEls.length; ++i) {
+            var th = thrValEls[i];
+            if (th.cfg.key === 'ttmax') {
+                th.el.textContent = fmtTemp(tpmsPrefs.ttmax);
+            } else {
+                th.el.textContent = (tpmsPrefs[th.cfg.key] / 10).toFixed(1) + 'b';
+            }
+        }
+        scanBtnRef.textContent = tpmsState.sc ? 'D\u1eebng qu\u00e9t' : 'Qu\u00e9t C33';
+        scanBtnRef.className = 'vmp-btn' + (tpmsState.sc ? ' vmp-on' : '');
+        swapBtnRef.textContent = swapMode ? (swapFirst >= 0 ? 'Ch\u1ecdn b\u00e1nh 2...' : 'Ch\u1ecdn b\u00e1nh 1...') : '\u0110\u1ea3o l\u1ed1p';
+        swapBtnRef.className = 'vmp-btn' + (swapMode ? ' vmp-on' : '');
+
+        var sd = tpmsState.sd || [];
+        var sKey = '';
+        for (i = 0; i < sd.length && i < 4; ++i) { sKey += sd[i].join(',') + ';'; }
+        if (sKey !== scanKey) {
+            scanKey = sKey;
+            while (scanListEl.firstChild) { scanListEl.removeChild(scanListEl.firstChild); }
+            scanBtns = [];
+            for (i = 0; i < sd.length && i < 4; ++i) {
+                (function (dev) {
+                    var b = el('button', 'vmt-dev', (dev[3] || 'TPMS') + ' (' + dev[2] + 'dBm)', scanListEl);
+                    b.type = 'button';
+                    b.onclick = function () {
+                        sendTpmsCmd('pair/' + dev[0] + '/' + dev[1] + '/' + (dev[3] || 'TPMS'));
+                    };
+                    scanBtns.push(b);
+                }(sd[i]));
+            }
+            rebuildControls();
+        }
+
+        for (i = 0; i < controls.length; ++i) {
+            var ccls = controls[i].className.replace(/\s*vmp-focus/g, '');
+            if (panelOpen && i === focusIdx) { ccls += ' vmp-focus'; }
+            controls[i].className = ccls;
+        }
+
+        var now = new Date().getTime();
         if (!ready) {
             statusEl.textContent = '\u0110ang k\u1ebft n\u1ed1i vmhud_bled...';
-        } else if (pending) {
+        } else if (activeTab === 1) {
+            if (swapNotice && now < swapNoticeUntil) {
+                statusEl.textContent = swapNotice;
+            } else if (!tpmsState.e) {
+                statusEl.textContent = 'Ch\u01b0a th\u1ea5y ESP32 USB (/dev/ttyACM0). C\u1eafm ESP32-S3 \u0111\u1ec3 d\u00f9ng TPMS C33.';
+            } else if (tpmsState.sc) {
+                statusEl.textContent = '\u0110ang qu\u00e9t c\u1ea3m bi\u1ebfn iCar C33... (' + sd.length + ' thi\u1ebft b\u1ecb)';
+            } else if (tpmsState.c) {
+                statusEl.textContent = '\u0110\u00e3 k\u1ebft n\u1ed1i ' + (tpmsState.nm || tpmsState.mac) + ' | V\u1ecb tr\u00ed: ' + tpmsPrefs.tx + ', ' + tpmsPrefs.ty;
+            } else if (tpmsState.mac) {
+                statusEl.textContent = '\u0110ang ch\u1edd ' + (tpmsState.nm || tpmsState.mac) + ' k\u1ebft n\u1ed1i...';
+            } else {
+                statusEl.textContent = 'Ch\u01b0a gh\u00e9p iCar C33. B\u1ea5m "Qu\u00e9t C33" \u0111\u1ec3 t\u00ecm thi\u1ebft b\u1ecb.';
+            }
+        } else if (pending || tpmsPending) {
             statusEl.textContent = '\u0110ang l\u01b0u c\u00e0i \u0111\u1eb7t...';
         } else if (!liveState.c) {
             statusEl.textContent = '\u0110\u00e3 l\u01b0u. \u0110ang ch\u1edd t\u00edn hi\u1ec7u VietMap Live.';
@@ -1071,7 +1629,7 @@
                 audioSourceId: 'None',
                 mmuiEvent: '_VmHudOsdOpen'
             },
-            text1: 'VietMap Overlay',
+            text1: 'VietMap & TPMS',
             disabled: false,
             itemStyle: 'style01',
             hasCaret: false,

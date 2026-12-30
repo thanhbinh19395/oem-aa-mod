@@ -1033,7 +1033,7 @@ then
     if [ "$HAS_CMU_BLE" -eq 1 ] && [ "$HAS_ESP32" -eq 1 ]; then
       /jci/tools/jci-dialog --question \
         --title="oem-aa-mod - VietMap Bridge" \
-        --text="Choose VietMap HUD bridge:\n• CMU BLE: Built-in Mazda Bluetooth (no ESP32)\n• ESP32 USB: External ESP32 via USB" \
+        --text="Choose VietMap HUD bridge:\n• CMU BLE: Built-in Mazda Bluetooth (no ESP32)\n• ESP32 USB: All-in-one ESP32 (VietMap + TPMS C33)" \
         --ok-label="CMU BLE" \
         --cancel-label="ESP32 USB"
       if [ $? -eq 0 ]; then
@@ -1080,6 +1080,10 @@ then
     if [ "$HAS_ESP32" -eq 1 ]; then
       cp "${MYDIR}/splim_seriald" "${MOD_DIR}/" && echo "splim_seriald has been copied"
       chmod 0755 "${MOD_DIR}/splim_seriald"
+      if [ -f "${MYDIR}/vmhud_bled" ]; then
+        cp "${MYDIR}/vmhud_bled" "${MOD_DIR}/vmhud_bled" && echo "vmhud_bled (serial bridge) has been copied"
+        chmod 0755 "${MOD_DIR}/vmhud_bled"
+      fi
       cp "${MYDIR}/splim_seriald_start.sh" /data_persist/ && echo "splim_seriald_start.sh has been copied"
       chmod 0755 /data_persist/splim_seriald_start.sh
     fi
@@ -1204,7 +1208,7 @@ then
       echo "WARNING: ${MASTER} absent, NaviSupported not set"
     fi
     patch_disclaimer
-    if [ "$BRIDGE_MODE" = "cmu" ]; then
+    if [ "$BRIDGE_MODE" = "cmu" ] || [ "$BRIDGE_MODE" = "esp32" ]; then
       patch_vmhud_osd
     else
       unpatch_vmhud_osd
@@ -1327,7 +1331,7 @@ else
     rm -f "${MOD_DIR}/splim_udpd" && echo "Removed splim_udpd"
     rm -f /data_persist/splim_udpd_start.sh && echo "Removed splim_udpd_start.sh"
     killall -q splim_seriald 2>/dev/null
-    rm -f "${MOD_DIR}/splim_seriald" && echo "Removed splim_seriald"
+    rm -f "${MOD_DIR}/splim_seriald" "${MOD_DIR}/vmhud_bled" && echo "Removed splim_seriald and vmhud_bled"
     rm -f /data_persist/splim_seriald_start.sh && echo "Removed splim_seriald_start.sh"
     killall -q vmhud_bled 2>/dev/null || true
     rm -rf /data_persist/vmhud-ble /data_persist/vmhud-osd && echo "Removed /data_persist/vmhud-ble and /data_persist/vmhud-osd"
