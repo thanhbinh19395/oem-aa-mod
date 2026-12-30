@@ -143,11 +143,18 @@ class VmhudEngine {
   void setLiveActivityEnabled(bool en) {
     if (liveActivityEnabled_ == en) return;
     liveActivityEnabled_ = en;
+    refreshCphCharacteristic(0);
     if (!en) {
       if (wakeBeaconRequested_ && cb_.stopWakeBeacon) {
         cb_.stopWakeBeacon(cb_.ctx);
       }
       wakeBeaconRequested_ = false;
+      cphForceNotify_ = false;
+      if (subCph_ && lastCphNotified_.vietmapConnected) {
+        if (gatt_.notifyCphTelemetry(lastCphWire_, lastCphWireLen_)) {
+          lastCphNotified_ = lastCphBuilt_;
+        }
+      }
     } else {
       cphForceNotify_ = true;
     }
@@ -1106,7 +1113,7 @@ class VmhudEngine {
 
   void refreshCphCharacteristic(uint64_t /*nowMs*/) {
     vmhud::CphTelemetryState st{};
-    const bool vmActive = vietmapActive();
+    const bool vmActive = liveActivityEnabled_ && vietmapActive();
     st.vietmapConnected = vmActive;
     st.cmuConnected = true;
     st.cmuDebugEnabled = debugEnabled_;

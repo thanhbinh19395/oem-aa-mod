@@ -1347,16 +1347,63 @@ void testLiveActivityToggle() {
   eng.tick(3500);
   assert(h.wakeBeaconStarts == 0);
 
+  // ATT Read on FFF9 (0x0022) while disabled must keep cmuConnected=true but mask
+  // vietmapConnected=false and postedSpeedLimit=0 so TPMS wakeup cannot flash Live Activity.
+  auto readFff9 = [&]() -> std::vector<uint8_t> {
+    h.attTx.clear();
+    const uint8_t rdReq[3] = {vmhud_ble::kAttReadReq, 0x22, 0x00};
+    h.gatt.handleAttPdu(rdReq, sizeof(rdReq));
+    assert(h.attTx.size() == 1);
+    assert(h.attTx[0][0] == vmhud_ble::kAttReadRsp);
+    assert(h.attTx[0].size() >= 19u);
+    assert(h.attTx[0][1] == vmhud::kCphV2FrameMagic);
+    return h.attTx[0];
+  };
+  {
+    auto rsp = readFff9();
+    assert((rsp[3] & vmhud::kCphFlagCmuConn) != 0);
+    assert((rsp[3] & vmhud::kCphFlagVietMapConn) == 0);
+    assert(rsp[4] == 0);
+  }
+
   // Re-enabling Live Activity immediately permits FFF9 notify & wake beacon.
   eng.setLiveActivityEnabled(true);
   assert(eng.liveActivityEnabled());
   eng.onCphSubChange(1, 3600);
   assert(!h.cphNotifies.empty());
+  assert((h.cphNotifies.back()[2] & vmhud::kCphFlagVietMapConn) != 0);
+  assert(h.cphNotifies.back()[3] == 60);
+
+  // Disabling while subscribed emits exactly ONE teardown notify (vietmapConnected=0, lim=0),
+  // and subsequent H50 speed-limit updates emit ZERO additional notifies and stay masked on read.
+  const size_t notifiesBeforeDisable = h.cphNotifies.size();
+  eng.setLiveActivityEnabled(false);
+  assert(h.cphNotifies.size() == notifiesBeforeDisable + 1u);
+  assert((h.cphNotifies.back()[2] & vmhud::kCphFlagCmuConn) != 0);
+  assert((h.cphNotifies.back()[2] & vmhud::kCphFlagVietMapConn) == 0);
+  assert(h.cphNotifies.back()[3] == 0);
+
+  const uint8_t spPayload80[5] = {80, 0, 0, 0, 0};
+  uint8_t spEnc80[32];
+  size_t spLen80 = vmhud::h50BuildEncryptedFrame(
+      vmhud::kH50CmdSpeedLimitAndStick, spPayload80, sizeof(spPayload80), 101u,
+      spEnc80, sizeof(spEnc80), vmhud_ble::aes128Cbc, false);
+  eng.onH50Write(spEnc80, spLen80, 3650);
+  eng.tick(3650);
+  assert(h.cphNotifies.size() == notifiesBeforeDisable + 1u);
+  {
+    auto rsp = readFff9();
+    assert((rsp[3] & vmhud::kCphFlagCmuConn) != 0);
+    assert((rsp[3] & vmhud::kCphFlagVietMapConn) == 0);
+    assert(rsp[4] == 0);
+  }
+
+  // Re-enable, unsubscribe, wait for wake beacon, then disable to verify stopWakeBeacon.
+  eng.setLiveActivityEnabled(true);
   eng.onCphSubChange(0, 3700);
   eng.tick(4500);
   assert(h.wakeBeaconStarts == 1);
 
-  // Disabling again stops active wake beacon immediately.
   eng.setLiveActivityEnabled(false);
   assert(h.wakeBeaconStops >= 1);
   printf("  [PASS] testLiveActivityToggle\n");
