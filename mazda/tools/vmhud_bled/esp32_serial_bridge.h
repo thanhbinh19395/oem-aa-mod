@@ -411,8 +411,10 @@ class Esp32SerialBridge {
 
     if (vmActive) {
       const uint8_t lim = (rawLim_ >= 5u && rawLim_ <= 200u) ? rawLim_ : 0u;
+      const bool canOverFresh = canOverActive_ && lastCanOverMs_ != 0u &&
+                                elapsed(nowMs, lastCanOverMs_) <= kSpeedStaleMs;
       snap.postedSpeedLimit = lim;
-      snap.overspeed = (lim != 0u) && (canOverActive_ ? canOverspeed_ : rawOver_);
+      snap.overspeed = (lim != 0u) && (canOverFresh ? canOverspeed_ : rawOver_);
       snap.stickySign1 = rawSt1_;
       snap.stickySign2 = rawSt2_;
       if (rawNextLim_ >= 5u && rawNextLim_ <= 200u && rawNextLim_ != lim) {

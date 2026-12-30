@@ -109,8 +109,9 @@ class TpmsClient {
       store_->end();
     }
     resetReadings();
+    const bool wasConn = connected_ || (client_ && client_->isConnected());
     disconnectNow();
-    nextConnectTryMs_ = millis();
+    nextConnectTryMs_ = millis() + (wasConn ? 300u : 0u);
     dirtyEmit_ = true;
   }
 
@@ -412,6 +413,9 @@ class TpmsClient {
         client_->disconnect();
       }
     }
+    connecting_ = false;
+    connectReadyFlag_ = false;
+    connectFailFlag_ = false;
     connected_ = false;
     notifyChar_ = nullptr;
     writeChar_ = nullptr;
@@ -436,8 +440,18 @@ class TpmsClient {
       client_->setClientCallbacks(&clientCb_, false);
       client_->setConnectTimeout(2500);
     }
+    NimBLEAddress addr(std::string(mac), addrType);
     if (client_->isConnected()) {
-      connected_ = true;
+      if (client_->getPeerAddress() == addr) {
+        if (!notifyChar_) {
+          finishSubscribe(now);
+        } else {
+          connected_ = true;
+        }
+      } else {
+        client_->disconnect();
+        nextConnectTryMs_ = now + 300u;
+      }
       return;
     }
 
@@ -445,7 +459,6 @@ class TpmsClient {
     connectFailFlag_ = false;
     disconnectedFlag_ = false;
 
-    NimBLEAddress addr(std::string(mac), addrType);
     // Async connect so loop() never blocks; skip MTU exchange (C33 frames are <= 19 B).
     if (client_->connect(addr, true, true, false)) {
       connecting_ = true;

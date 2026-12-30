@@ -617,6 +617,10 @@
         return (Math.round(bar100 * 1.45) / 10).toFixed(1);
     }
 
+    function tpmsWheelKey(w) {
+        return [w[0], w[1], w[2], w[3] > 90 ? 1 : 0].join(',');
+    }
+
     function fmtTemp(tempC) {
         if (typeof tempC !== 'number' || tempC <= -128) { return '--'; }
         if (tpmsPrefs.tt === 1) {
@@ -720,10 +724,9 @@
         if (drag && drag.kind === 'tpms') { return; }
 
         ensureTpmsBubble();
-        function wKey(w) { return [w[0], w[1], w[2], w[3] > 90 ? 1 : 0].join(','); }
         var key = [
             tpmsPrefs.tu, tpmsPrefs.tt, tpmsPrefs.tmin, tpmsPrefs.tmax, tpmsPrefs.ttmax,
-            wKey(st.w[0]), wKey(st.w[1]), wKey(st.w[2]), wKey(st.w[3])
+            tpmsWheelKey(st.w[0]), tpmsWheelKey(st.w[1]), tpmsWheelKey(st.w[2]), tpmsWheelKey(st.w[3])
         ].join('|');
         if (key !== tpmsKey) {
             tpmsKey = key;
@@ -1109,12 +1112,14 @@
                 swapNoticeUntil = new Date().getTime() + 4000;
             }
         }
+        var rxRev = data.p ? (data.p.rev || 0) : 0;
+        var vmAcked = !pending || (data.p && (rxRev === vmRev || (tpmsPending && tpmsRev > vmRev && rxRev === tpmsRev)));
+        var tpmsAcked = !tpmsPending || (data.p && (rxRev === tpmsRev || (pending && vmRev > tpmsRev && rxRev === vmRev)));
         if (data.p) {
-            var rxRev = data.p.rev || 0;
             if (!pending && !tpmsPending && rxRev > revSeq) {
                 revSeq = rxRev;
             }
-            if (!pending || rxRev === vmRev || (!tpmsPending && rxRev >= vmRev)) {
+            if (vmAcked) {
                 if (!drag || drag.kind !== 'vm') {
                     prefs.x = data.p.x;
                     prefs.y = data.p.y;
@@ -1131,8 +1136,7 @@
             }
         }
         if (data.tp) {
-            var tRxRev = data.p ? (data.p.rev || 0) : 0;
-            if (!tpmsPending || (data.p && (tRxRev === tpmsRev || (!pending && tRxRev >= tpmsRev)))) {
+            if (tpmsAcked) {
                 if (!drag || drag.kind !== 'tpms') {
                     tpmsPrefs.tx = data.tp.tx;
                     tpmsPrefs.ty = data.tp.ty;
