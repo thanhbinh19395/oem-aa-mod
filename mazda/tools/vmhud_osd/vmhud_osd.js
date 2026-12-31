@@ -350,12 +350,14 @@
             '.vmo-pill{display:inline-block;padding:0;background:transparent;border:none;white-space:nowrap}',
             '.vmo-card{display:inline-block;background:transparent;border:none;padding:0;color:#fff}',
             '.vmo-vcard{padding:0;text-align:center}',
-            '.vmo-ucard{padding:0;width:214px;box-sizing:border-box}',
+            '.vmo-ucard{padding:0;width:188px;box-sizing:border-box}',
             '.vmo-ring{position:relative;display:inline-block;vertical-align:middle;text-align:center}',
             '.vmo-ring img{display:block;width:100%;height:100%}',
             '.vmo-ring span{position:absolute;left:0;right:0;top:0;bottom:0;font-weight:bold;color:#111;text-align:center}',
-            '.vmo-spd-lbl{position:absolute;left:0;right:0;text-align:center;color:#d6e4f2;font-weight:bold}',
             '.vmo-ring-spd span{color:#fff}',
+            '.vmo-combo{position:relative;display:inline-block;vertical-align:middle}',
+            '.vmo-combo-lim{position:absolute;left:0;top:0;z-index:1}',
+            '.vmo-combo-spd{position:absolute;right:0;bottom:0;z-index:2}',
             '#vmhud-over{position:absolute;top:0;left:0;right:0;bottom:0;z-index:99987;pointer-events:none;box-sizing:border-box;border:3px solid rgba(255,64,64,0.92);display:none;-o-animation:vmoFlash 1s ease-in-out infinite;animation:vmoFlash 1s ease-in-out infinite}',
             '.vmo-eg{position:absolute;pointer-events:none}',
             '.vmo-eg-t{top:0;left:0;right:0;height:80px;background:-o-linear-gradient(top,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%);background:linear-gradient(to bottom,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%)}',
@@ -450,17 +452,22 @@
         return wrap;
     }
 
-    function makeSpeedRing(parent, spd, size, extraCls) {
-        var wrap = el('span', 'vmo-ring vmo-ring-spd' + (extraCls ? (' ' + extraCls) : ''), null, parent);
-        wrap.style.width = size + 'px';
-        wrap.style.height = size + 'px';
-        iconImg('ring_spd', '', wrap);
-        var num = el('span', '', spd >= 0 ? String(spd) : '--', wrap);
-        num.style.fontSize = Math.round(size * 0.34) + 'px';
-        num.style.lineHeight = Math.round(size * 0.78) + 'px';
-        var unit = el('b', 'vmo-spd-lbl', 'km/h', wrap);
-        unit.style.bottom = Math.round(size * 0.14) + 'px';
-        unit.style.fontSize = Math.max(8, Math.round(size * 0.17)) + 'px';
+    function makeSpeedLimitCombo(parent, limit, spd, showSpd, size, extraCls) {
+        if (!showSpd) {
+            return makeLimitRing(parent, limit, false, size, extraCls);
+        }
+        var bSize = Math.round(size * 0.60);
+        var wrap = el('span', 'vmo-combo' + (extraCls ? (' ' + extraCls) : ''), null, parent);
+        wrap.style.width = (size + Math.round(bSize * 0.42)) + 'px';
+        wrap.style.height = (size + Math.round(bSize * 0.34)) + 'px';
+        makeLimitRing(wrap, limit, false, size, 'vmo-combo-lim');
+        var sp = el('span', 'vmo-ring vmo-ring-spd vmo-combo-spd', null, wrap);
+        sp.style.width = bSize + 'px';
+        sp.style.height = bSize + 'px';
+        iconImg('ring_spd', '', sp);
+        var num = el('span', '', spd >= 0 ? String(spd) : '--', sp);
+        num.style.fontSize = Math.round(bSize * (spd >= 100 ? 0.38 : 0.46)) + 'px';
+        num.style.lineHeight = bSize + 'px';
         return wrap;
     }
 
@@ -512,10 +519,7 @@
         var i;
         if (mode === 1) {
             var pill = el('div', 'vmo-pill', null, bubbleEl);
-            if (showSpd) {
-                makeSpeedRing(pill, st.spd, 50, 'vmo-mr6');
-            }
-            makeLimitRing(pill, st.lim, !!st.ov, 54, '');
+            makeSpeedLimitCombo(pill, st.lim, st.spd, showSpd, 58, '');
             return;
         }
 
@@ -525,10 +529,8 @@
             var card2 = el('div', 'vmo-card', null, main2);
             var top2 = el('div', '', null, card2);
             top2.style.whiteSpace = 'nowrap';
-            makeLimitRing(top2, st.lim, !!st.ov, 50, '');
-            if (showSpd) {
-                makeSpeedRing(top2, st.spd, 48, 'vmo-ml6');
-            }
+            top2.style.textAlign = 'center';
+            makeSpeedLimitCombo(top2, st.lim, st.spd, showSpd, 56, '');
             if (upcoming.length) {
                 el('div', 'vmo-hsep', null, card2);
                 var bot2 = el('div', '', null, card2);
@@ -545,10 +547,7 @@
         if (mode === 3) {
             var card3 = el('div', 'vmo-card', null, bubbleEl);
             card3.style.whiteSpace = 'nowrap';
-            if (showSpd) {
-                makeSpeedRing(card3, st.spd, 46, 'vmo-mr6');
-            }
-            makeLimitRing(card3, st.lim, !!st.ov, 50, '');
+            makeSpeedLimitCombo(card3, st.lim, st.spd, showSpd, 54, '');
             if (upcoming.length) {
                 el('span', 'vmo-vsep', null, card3);
                 for (i = 0; i < upcoming.length; ++i) {
@@ -564,11 +563,7 @@
             var main4 = el('div', 'vmo-cell', null, wrap4);
             var card4 = el('div', 'vmo-card vmo-vcard', null, main4);
             var lim4 = el('div', '', null, card4);
-            makeLimitRing(lim4, st.lim, !!st.ov, 50, 'vmo-blk');
-            if (showSpd) {
-                var spd4 = el('div', 'vmo-mt6', null, card4);
-                makeSpeedRing(spd4, st.spd, 46, 'vmo-blk');
-            }
+            makeSpeedLimitCombo(lim4, st.lim, st.spd, showSpd, 54, 'vmo-blk');
             if (upcoming.length) {
                 el('div', 'vmo-hsep', null, card4);
                 for (i = 0; i < upcoming.length; ++i) {
@@ -599,10 +594,7 @@
         var uright = el('div', 'vmo-ucell', null, urow);
         uright.style.textAlign = 'right';
         uright.style.whiteSpace = 'nowrap';
-        makeLimitRing(uright, st.lim, !!st.ov, 42, '');
-        if (showSpd) {
-            makeSpeedRing(uright, st.spd, 40, 'vmo-ml6');
-        }
+        makeSpeedLimitCombo(uright, st.lim, st.spd, showSpd, 48, '');
         if (upcoming.length || sticky.length) {
             var bot5 = el('div', 'vmo-mt6', null, bubbleEl);
             bot5.style.whiteSpace = 'nowrap';
