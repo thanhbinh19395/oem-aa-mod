@@ -37,10 +37,14 @@ class TpmsClient {
     scanCb_.owner = this;
     clientCb_.owner = this;
     NimBLEScan *scan = NimBLEDevice::getScan();
-    scan->setScanCallbacks(&scanCb_, false);
+    scan->setScanCallbacks(&scanCb_, true);  // software dedup allows ADV_IND -> SCAN_RSP name upgrades
     scan->setActiveScan(true);
-    scan->setInterval(120);
-    scan->setWindow(40);  // gentle duty cycle so H50 server remains responsive
+    scan->setInterval(100);
+    scan->setWindow(60);
+    scan->setMaxResults(0);
+#if CONFIG_BT_NIMBLE_EXT_ADV
+    scan->setPhy(NimBLEScan::SCAN_1M);
+#endif
     dirtyEmit_ = true;
   }
 
@@ -66,6 +70,7 @@ class TpmsClient {
       std::lock_guard<std::mutex> g(mutex_);
       devHead_ = 0;
       devTail_ = 0;
+      seenCount_ = 0;
     }
     scanning_ = true;
     scanEndMs_ = millis() + durationMs;
@@ -153,7 +158,7 @@ class TpmsClient {
         std::lock_guard<std::mutex> g(mutex_);
         if (devHead_ != devTail_) {
           e = devQueue_[devHead_];
-          devHead_ = static_cast<uint8_t>((devHead_ + 1u) & 7u);
+          devHead_ = static_cast<uint8_t>((devHead_ + 1u) & 15u);
           have = true;
         }
       }
@@ -285,8 +290,18 @@ class TpmsClient {
     char    name[32] = {};
   };
 
+  struct SeenScan {
+    char mac[18] = {};
+    bool hasName = false;
+    bool isTpms  = false;
+  };
+
   struct ScanCB : NimBLEScanCallbacks {
     TpmsClient *owner = nullptr;
+    void onDiscovered(const NimBLEAdvertisedDevice *dev) override {
+      if (!owner || !dev) return;
+      owner->onScanResult(dev);
+    }
     void onResult(const NimBLEAdvertisedDevice *dev) override {
       if (!owner || !dev) return;
       owner->onScanResult(dev);
@@ -351,39 +366,109 @@ class TpmsClient {
            up.find("C33") != std::string::npos ||
            up.find("I3C") != std::string::npos ||
            up.find("IP24") != std::string::npos ||
-           up.find("TAIYA") != std::string::npos;
+           up.find("TAIYA") != std::string::npos ||
+           up.find("JDY") != std::string::npos ||
+           up.find("BT05") != std::string::npos ||
+           up.find("MLT") != std::string::npos ||
+           up.find("HM-10") != std::string::npos ||
+           up.find("CC25") != std::string::npos ||
+           up.find("TIRE") != std::string::npos ||
+           up.find("BLE") != std::string::npos;
+  }
+
+  static bool hasBrandHint(const std::string &name) {
+    std::string up = name;
+    for (size_t i = 0; i < up.size(); ++i) up[i] = static_cast<char>(toupper(static_cast<unsigned char>(up[i])));
+    return up.find("TPMS") != std::string::npos ||
+           up.find("ICAR") != std::string::npos ||
+           up.find("C33") != std::string::npos;
   }
 
   void onScanResult(const NimBLEAdvertisedDevice *dev) {
-    bool match = false;
+    if (!dev->isConnectable()) return;
+
+    const std::string name = dev->haveName() ? dev->getName() : std::string();
+    std::string upName = name;
+    for (size_t i = 0; i < upName.size(); ++i) {
+      upName[i] = static_cast<char>(toupper(static_cast<unsigned char>(upName[i])));
+    }
+    if (upName.find("VIETMAP-HUD") != std::string::npos) return;
+
+    bool isTpms = false;
     if (dev->haveServiceUUID()) {
       const uint8_t cnt = dev->getServiceUUIDCount();
       for (uint8_t i = 0; i < cnt; ++i) {
         if (isTpmsUuid(dev->getServiceUUID(i))) {
-          match = true;
+          isTpms = true;
           break;
         }
       }
     }
-    const std::string name = dev->haveName() ? dev->getName() : std::string();
-    if (!match && !name.empty() && hasTpmsNameHint(name)) {
-      match = true;
+    if (!isTpms && !name.empty() && hasTpmsNameHint(name)) {
+      isTpms = true;
     }
-    if (!match) return;
+
+    const int rssi = dev->getRSSI();
+    const bool matchNamedClose = (!name.empty() && rssi >= -85);
+    const bool matchUnnamedNear = (name.empty() && rssi >= -68);
+    if (!isTpms && !matchNamedClose && !matchUnnamedNear) return;
 
     std::string macStr = dev->getAddress().toString();
     for (size_t i = 0; i < macStr.size(); ++i) {
       macStr[i] = static_cast<char>(toupper(static_cast<unsigned char>(macStr[i])));
     }
 
+    char label[32] = {};
+    if (isTpms) {
+      if (name.empty()) {
+        snprintf(label, sizeof(label), "iCar-TPMS");
+      } else if (!hasBrandHint(name)) {
+        char clean[26] = {};
+        sanitizeToken(name.c_str(), clean, sizeof(clean));
+        snprintf(label, sizeof(label), "TPMS %s", clean);
+      } else {
+        sanitizeToken(name.c_str(), label, sizeof(label));
+      }
+    } else if (!name.empty()) {
+      sanitizeToken(name.c_str(), label, sizeof(label));
+    } else if (macStr.size() >= 17u) {
+      snprintf(label, sizeof(label), "BLE-%c%c%c%c",
+               macStr[12], macStr[13], macStr[15], macStr[16]);
+    } else {
+      snprintf(label, sizeof(label), "BLE-DEV");
+    }
+
     ScanEntry e{};
     snprintf(e.mac, sizeof(e.mac), "%s", macStr.c_str());
     e.addrType = dev->getAddressType();
-    e.rssi = dev->getRSSI();
-    sanitizeToken(name.c_str(), e.name, sizeof(e.name));
+    e.rssi = static_cast<int8_t>((rssi < -127) ? -127 : (rssi > 0 ? 0 : rssi));
+    snprintf(e.name, sizeof(e.name), "%s", label);
 
+    const bool hasRealName = !name.empty();
     std::lock_guard<std::mutex> g(mutex_);
-    const uint8_t nextTail = static_cast<uint8_t>((devTail_ + 1u) & 7u);
+    int idx = -1;
+    for (uint8_t i = 0; i < seenCount_; ++i) {
+      if (strcmp(seenScan_[i].mac, e.mac) == 0) {
+        idx = static_cast<int>(i);
+        break;
+      }
+    }
+    if (idx >= 0) {
+      SeenScan &s = seenScan_[idx];
+      const bool upgraded = (hasRealName && !s.hasName) || (isTpms && !s.isTpms);
+      if (!upgraded) return;
+      s.hasName = s.hasName || hasRealName;
+      s.isTpms = s.isTpms || isTpms;
+    } else if (seenCount_ < 16u) {
+      SeenScan &s = seenScan_[seenCount_++];
+      snprintf(s.mac, sizeof(s.mac), "%s", e.mac);
+      s.hasName = hasRealName;
+      s.isTpms = isTpms;
+    } else if (!isTpms) {
+      return;
+    }
+
+    const uint8_t nextTail = static_cast<uint8_t>((devTail_ + 1u) & 15u);
     if (nextTail != devHead_) {
       devQueue_[devTail_] = e;
       devTail_ = nextTail;
@@ -509,6 +594,23 @@ class TpmsClient {
       }
     }
 
+    if (!wChar) {
+      NimBLERemoteService *wSvc = client_->getService("FFE5");
+      if (wSvc) {
+        const auto &wChars = wSvc->getCharacteristics(true);
+        for (auto *ch : wChars) {
+          if (!ch) continue;
+          if (ch->canWrite() || ch->canWriteNoResponse()) {
+            std::string us = ch->getUUID().toString();
+            for (size_t i = 0; i < us.size(); ++i) us[i] = static_cast<char>(toupper(static_cast<unsigned char>(us[i])));
+            if (!wChar || us.find("FFE9") != std::string::npos || us.find("FFE1") != std::string::npos) {
+              wChar = ch;
+            }
+          }
+        }
+      }
+    }
+
     NimBLERemoteCharacteristic *nChar = prefNotify ? prefNotify : fallbackNotify;
     if (!nChar) {
       client_->disconnect();
@@ -625,9 +727,11 @@ class TpmsClient {
   uint8_t  rxBuf_[512]{};
   size_t   rxHead_ = 0;
   size_t   rxTail_ = 0;
-  ScanEntry devQueue_[8]{};
-  uint8_t  devHead_ = 0;
-  uint8_t  devTail_ = 0;
+  ScanEntry devQueue_[16]{};
+  uint8_t   devHead_ = 0;
+  uint8_t   devTail_ = 0;
+  SeenScan  seenScan_[16]{};
+  uint8_t   seenCount_ = 0;
   bool     swapPending_ = false;
   uint8_t  pendingSwapW1_ = 0;
   uint8_t  pendingSwapW2_ = 0;
