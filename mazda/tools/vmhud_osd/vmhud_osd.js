@@ -346,7 +346,12 @@
         cssEl.textContent = [
             '#vmhud-osd{position:absolute;top:0;left:0;z-index:99989;pointer-events:auto;cursor:move;-webkit-user-select:none;user-select:none;touch-action:none;font-family:Arial,sans-serif}',
             '.vmo-wrap{display:table;border-collapse:collapse}',
+            '.vmo-tr{display:table-row}',
             '.vmo-cell{display:table-cell;vertical-align:top}',
+            '.vmo-mid{vertical-align:middle}',
+            '.vmo-ctr{text-align:center}',
+            '.vmo-pt6{padding-top:6px}',
+            '.vmo-pl8{padding-left:8px}',
             '.vmo-pill{display:inline-block;padding:0;background:transparent;border:none;white-space:nowrap}',
             '.vmo-card{display:inline-block;background:transparent;border:none;padding:0;color:#fff}',
             '.vmo-vcard{padding:0;text-align:center}',
@@ -373,10 +378,12 @@
             '.vmo-alert .vmo-ring{width:36px;height:36px;margin:0 auto}',
             '.vmo-alert .vmo-ring span{font-size:15px;line-height:36px}',
             '.vmo-dist{display:block;color:#fff;font-size:12px;font-weight:bold;line-height:14px;margin-top:2px;white-space:nowrap;text-shadow:0 1px 2px #000,0 0 4px #000,0 0 2px #000}',
-            '.vmo-stk-col{padding-left:5px}',
-            '.vmo-stk-col img{display:block;width:34px;height:34px;margin-bottom:4px}',
-            '.vmo-stk-row{padding-top:4px;white-space:nowrap}',
-            '.vmo-stk-row img{display:inline-block;width:34px;height:34px;margin-right:4px}',
+            '.vmo-stk-col{padding-left:6px;vertical-align:middle}',
+            '.vmo-stk-col img{display:block;width:32px;height:32px;margin-bottom:4px}',
+            '.vmo-stk-col img.vmo-last{margin-bottom:0}',
+            '.vmo-stk-row{padding-top:5px;white-space:nowrap;text-align:center}',
+            '.vmo-stk-row img{display:inline-block;width:32px;height:32px;margin-right:4px;vertical-align:top}',
+            '.vmo-stk-row img.vmo-last{margin-right:0}',
             '.vmo-lanes{text-align:center;background:transparent;padding:0;margin-bottom:4px;white-space:nowrap}',
             '.vmo-lanes img{display:inline-block;width:22px;height:28px;margin:0 1px}',
             '.vmo-urow{display:table;width:100%}',
@@ -488,7 +495,7 @@
         var col = el('div', 'vmo-cell vmo-stk-col', null, parent);
         var i;
         for (i = 0; i < sticky.length; ++i) {
-            iconImg('s' + hex2(sticky[i]), '', col);
+            iconImg('s' + hex2(sticky[i]), i === sticky.length - 1 ? 'vmo-last' : '', col);
         }
     }
 
@@ -497,7 +504,7 @@
         var row = el('div', 'vmo-stk-row', null, parent);
         var i;
         for (i = 0; i < sticky.length; ++i) {
-            iconImg('s' + hex2(sticky[i]), '', row);
+            iconImg('s' + hex2(sticky[i]), i === sticky.length - 1 ? 'vmo-last' : '', row);
         }
     }
 
@@ -525,53 +532,51 @@
 
         if (mode === 2) {
             var wrap2 = el('div', 'vmo-wrap', null, bubbleEl);
-            var main2 = el('div', 'vmo-cell', null, wrap2);
-            var card2 = el('div', 'vmo-card', null, main2);
-            var top2 = el('div', '', null, card2);
-            top2.style.whiteSpace = 'nowrap';
-            top2.style.textAlign = 'center';
-            makeSpeedLimitCombo(top2, st.lim, st.spd, showSpd, 56, '');
+            var row2a = el('div', 'vmo-tr', null, wrap2);
+            var spd2 = el('div', 'vmo-cell vmo-mid vmo-ctr', null, row2a);
+            makeSpeedLimitCombo(spd2, st.lim, st.spd, showSpd, 56, '');
+            renderStickyCol(row2a, sticky);
             if (upcoming.length) {
-                el('div', 'vmo-hsep', null, card2);
-                var bot2 = el('div', '', null, card2);
-                bot2.style.textAlign = 'center';
+                var row2b = el('div', 'vmo-tr', null, wrap2);
+                var bot2 = el('div', 'vmo-cell vmo-ctr vmo-pt6', null, row2b);
                 bot2.style.whiteSpace = 'nowrap';
                 for (i = 0; i < upcoming.length; ++i) {
                     renderAlertSlot(bot2, upcoming[i]);
                 }
             }
-            renderStickyCol(wrap2, sticky);
             return;
         }
 
         if (mode === 3) {
-            var card3 = el('div', 'vmo-card', null, bubbleEl);
-            card3.style.whiteSpace = 'nowrap';
-            makeSpeedLimitCombo(card3, st.lim, st.spd, showSpd, 54, '');
+            var wrap3 = el('div', 'vmo-wrap', null, bubbleEl);
+            var left3 = el('div', 'vmo-cell vmo-ctr', null, wrap3);
+            makeSpeedLimitCombo(left3, st.lim, st.spd, showSpd, 54, '');
+            renderStickyRow(left3, sticky);
             if (upcoming.length) {
-                el('span', 'vmo-vsep', null, card3);
+                var right3 = el('div', 'vmo-cell vmo-pl8', null, wrap3);
+                right3.style.whiteSpace = 'nowrap';
+                right3.style.paddingTop = '4px';
                 for (i = 0; i < upcoming.length; ++i) {
-                    renderAlertSlot(card3, upcoming[i]);
+                    renderAlertSlot(right3, upcoming[i]);
                 }
             }
-            renderStickyRow(bubbleEl, sticky);
             return;
         }
 
         if (mode === 4) {
             var wrap4 = el('div', 'vmo-wrap', null, bubbleEl);
-            var main4 = el('div', 'vmo-cell', null, wrap4);
-            var card4 = el('div', 'vmo-card vmo-vcard', null, main4);
-            var lim4 = el('div', '', null, card4);
+            var row4a = el('div', 'vmo-tr', null, wrap4);
+            var lim4 = el('div', 'vmo-cell vmo-mid vmo-ctr', null, row4a);
             makeSpeedLimitCombo(lim4, st.lim, st.spd, showSpd, 54, 'vmo-blk');
+            renderStickyCol(row4a, sticky);
             if (upcoming.length) {
-                el('div', 'vmo-hsep', null, card4);
+                var row4b = el('div', 'vmo-tr', null, wrap4);
+                var bot4 = el('div', 'vmo-cell vmo-ctr vmo-pt6', null, row4b);
                 for (i = 0; i < upcoming.length; ++i) {
-                    var slot4 = el('div', i > 0 ? 'vmo-mt6' : '', null, card4);
+                    var slot4 = el('div', i > 0 ? 'vmo-mt6' : '', null, bot4);
                     renderAlertSlot(slot4, upcoming[i]);
                 }
             }
-            renderStickyCol(wrap4, sticky);
             return;
         }
 
