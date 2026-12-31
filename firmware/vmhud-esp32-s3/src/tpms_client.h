@@ -45,6 +45,7 @@ class TpmsClient {
 #if CONFIG_BT_NIMBLE_EXT_ADV
     scan->setPhy(NimBLEScan::SCAN_1M);
 #endif
+    nextConnectTryMs_ = millis() + 1000u;
     dirtyEmit_ = true;
   }
 
@@ -197,17 +198,17 @@ class TpmsClient {
       notifyChar_ = nullptr;
       writeChar_ = nullptr;
       framer_.reset();
-      nextConnectTryMs_ = now + 3000u;
+      nextConnectTryMs_ = now + 1500u;
       dirtyEmit_ = true;
     }
     if (connectFailFlag_) {
       connectFailFlag_ = false;
       connecting_ = false;
-      nextConnectTryMs_ = now + 4000u;
+      nextConnectTryMs_ = now + 1500u;
     }
-    if (connecting_ && static_cast<int32_t>(now - connectStartedMs_) >= 4000) {
+    if (connecting_ && static_cast<int32_t>(now - connectStartedMs_) >= 10000) {
       cancelConnecting();
-      nextConnectTryMs_ = now + 4000u;
+      nextConnectTryMs_ = now + 1500u;
     }
     if (connectReadyFlag_) {
       connectReadyFlag_ = false;
@@ -270,7 +271,7 @@ class TpmsClient {
     }
     if (!connected_ && !connecting_ && !scanning_ && macCopy[0] != '\0' &&
         static_cast<int32_t>(now - nextConnectTryMs_) >= 0) {
-      nextConnectTryMs_ = now + 4000u;
+      nextConnectTryMs_ = now + 1500u;
       startAsyncConnect(macCopy, atCopy, now);
     }
 
@@ -523,7 +524,11 @@ class TpmsClient {
       client_ = NimBLEDevice::createClient();
       if (!client_) return;
       client_->setClientCallbacks(&clientCb_, false);
-      client_->setConnectTimeout(2500);
+#if CONFIG_BT_NIMBLE_EXT_ADV
+      client_->setConnectPhy(BLE_GAP_LE_PHY_1M_MASK);
+#endif
+      client_->setConnectionParams(12, 24, 0, 400, 100, 60);
+      client_->setConnectTimeout(8000);
     }
     NimBLEAddress addr(std::string(mac), addrType);
     if (client_->isConnected()) {
@@ -550,14 +555,14 @@ class TpmsClient {
       connectStartedMs_ = now;
     } else {
       connecting_ = false;
-      nextConnectTryMs_ = now + 4000u;
+      nextConnectTryMs_ = now + 1500u;
     }
   }
 
   void finishSubscribe(uint32_t now) {
     if (!client_ || !client_->isConnected()) {
       connected_ = false;
-      nextConnectTryMs_ = now + 4000u;
+      nextConnectTryMs_ = now + 1500u;
       return;
     }
 
@@ -568,7 +573,7 @@ class TpmsClient {
     if (!svc) {
       client_->disconnect();
       connected_ = false;
-      nextConnectTryMs_ = now + 4000u;
+      nextConnectTryMs_ = now + 1500u;
       return;
     }
 
@@ -615,7 +620,7 @@ class TpmsClient {
     if (!nChar) {
       client_->disconnect();
       connected_ = false;
-      nextConnectTryMs_ = now + 4000u;
+      nextConnectTryMs_ = now + 1500u;
       return;
     }
 
@@ -626,7 +631,7 @@ class TpmsClient {
     if (!nChar->subscribe(useNotify, cb)) {
       client_->disconnect();
       connected_ = false;
-      nextConnectTryMs_ = now + 4000u;
+      nextConnectTryMs_ = now + 1500u;
       return;
     }
 
