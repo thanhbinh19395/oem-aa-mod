@@ -29,6 +29,7 @@ struct OsdPrefs {
   uint16_t y            = 24;    // 0..480 px
   uint8_t  opacity      = 100;   // 100 | 85 | 70 | 50
   uint8_t  showSpeed    = 1;     // 0 | 1
+  uint8_t  showLanes    = 1;     // 0 | 1
   uint8_t  cameraAlerts = 0;     // 0 | 1
   uint8_t  liveActivity = 0;     // 0 | 1 (default off: standalone CMU mode)
   uint8_t  overTol      = 0;     // 0..20 km/h
@@ -127,6 +128,8 @@ inline bool loadOsdPrefs(const char *path, OsdPrefs &out) {
         out.opacity = static_cast<uint8_t>(val); anyParsed = true;
       } else if (strcmp(k, "show_speed") == 0 && parseUintStrict(v, 1u, val)) {
         out.showSpeed = static_cast<uint8_t>(val); anyParsed = true;
+      } else if (strcmp(k, "show_lanes") == 0 && parseUintStrict(v, 1u, val)) {
+        out.showLanes = static_cast<uint8_t>(val); anyParsed = true;
       } else if (strcmp(k, "camera_alerts") == 0 && parseUintStrict(v, 1u, val)) {
         out.cameraAlerts = static_cast<uint8_t>(val); anyParsed = true;
       } else if (strcmp(k, "live_activity") == 0 && parseUintStrict(v, 1u, val)) {
@@ -170,13 +173,14 @@ inline bool saveOsdPrefs(const char *path, const OsdPrefs &prefs) {
   int tn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
   if (tn <= 0 || static_cast<size_t>(tn) >= sizeof(tmpPath)) return false;
 
-  char body[512];
+  char body[576];
   int bn = snprintf(body, sizeof(body),
                     "mode=%u\n"
                     "x=%u\n"
                     "y=%u\n"
                     "opacity=%u\n"
                     "show_speed=%u\n"
+                    "show_lanes=%u\n"
                     "camera_alerts=%u\n"
                     "live_activity=%u\n"
                     "over_tol=%u\n"
@@ -195,6 +199,7 @@ inline bool saveOsdPrefs(const char *path, const OsdPrefs &prefs) {
                     static_cast<unsigned>(prefs.y),
                     static_cast<unsigned>(prefs.opacity),
                     static_cast<unsigned>(prefs.showSpeed),
+                    static_cast<unsigned>(prefs.showLanes),
                     static_cast<unsigned>(prefs.cameraAlerts),
                     static_cast<unsigned>(prefs.liveActivity),
                     static_cast<unsigned>(prefs.overTol),
@@ -812,7 +817,7 @@ class OsdWsServer {
                      "\"ni\":%u,"
                      "\"ndi\":%u,"
                      "\"ln\":%s,"
-                     "\"p\":{\"m\":%u,\"x\":%u,\"y\":%u,\"op\":%u,\"sp\":%u,"
+                     "\"p\":{\"m\":%u,\"x\":%u,\"y\":%u,\"op\":%u,\"sp\":%u,\"ln\":%u,"
                      "\"cam\":%u,\"la\":%u,\"tol\":%u,\"dbg\":%u,\"rev\":%u},"
                      "\"tp\":{\"tm\":%u,\"tx\":%u,\"ty\":%u,\"tu\":%u,\"tt\":%u,"
                      "\"tmin\":%u,\"tmax\":%u,\"ttmax\":%u},"
@@ -842,6 +847,7 @@ class OsdWsServer {
                      static_cast<unsigned>(prefs_.y),
                      static_cast<unsigned>(prefs_.opacity),
                      static_cast<unsigned>(prefs_.showSpeed),
+                     static_cast<unsigned>(prefs_.showLanes),
                      static_cast<unsigned>(prefs_.cameraAlerts),
                      static_cast<unsigned>(prefs_.liveActivity),
                      static_cast<unsigned>(prefs_.overTol),
@@ -944,21 +950,22 @@ class OsdWsServer {
     if (strncmp(text, "save/", 5) != 0) return;
     char copy[256];
     snprintf(copy, sizeof(copy), "%s", text + 5);
-    const char *parts[10];
+    const char *parts[11];
     size_t nparts = 0;
     char *cur = copy;
-    while (cur && nparts < 10u) {
+    while (cur && nparts < 11u) {
       parts[nparts++] = cur;
       char *next = strchr(cur, '/');
       if (!next) break;
       *next = '\0';
       cur = next + 1;
-      if (nparts == 10u) return;  // extra trailing segments rejected
+      if (nparts == 11u) return;  // extra trailing segments rejected
     }
-    if (nparts != 10u) return;
+    if (nparts != 10u && nparts != 11u) return;
 
     uint32_t vMode = 0, vX = 0, vY = 0, vOp = 0, vSp = 0;
     uint32_t vCam = 0, vLa = 0, vTol = 0, vDbg = 0, vRev = 0;
+    uint32_t vLn = prefs_.showLanes;
     if (!parseUintStrict(parts[0], 5u, vMode) ||
         !parseUintStrict(parts[1], 800u, vX) ||
         !parseUintStrict(parts[2], 480u, vY) ||
@@ -969,7 +976,8 @@ class OsdWsServer {
         !parseUintStrict(parts[6], 1u, vLa) ||
         !parseUintStrict(parts[7], 20u, vTol) ||
         !parseUintStrict(parts[8], 1u, vDbg) ||
-        !parseUintStrict(parts[9], 2147483647u, vRev)) {
+        !parseUintStrict(parts[9], 2147483647u, vRev) ||
+        (nparts == 11u && !parseUintStrict(parts[10], 1u, vLn))) {
       return;
     }
 
@@ -979,6 +987,7 @@ class OsdWsServer {
     prefs_.y = static_cast<uint16_t>(vY);
     prefs_.opacity = static_cast<uint8_t>(vOp);
     prefs_.showSpeed = static_cast<uint8_t>(vSp);
+    if (nparts == 11u) prefs_.showLanes = static_cast<uint8_t>(vLn);
     prefs_.cameraAlerts = static_cast<uint8_t>(vCam);
     prefs_.liveActivity = static_cast<uint8_t>(vLa);
     prefs_.overTol = static_cast<uint8_t>(vTol);

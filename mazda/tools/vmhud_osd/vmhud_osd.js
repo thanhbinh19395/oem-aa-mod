@@ -24,6 +24,7 @@
         y: 24,
         op: 100,
         sp: 1,
+        ln: 1,
         cam: 0,
         la: 0,
         tol: 0,
@@ -384,8 +385,9 @@
             '.vmo-stk-row{padding-top:5px;white-space:nowrap;text-align:center}',
             '.vmo-stk-row img{display:inline-block;width:32px;height:32px;margin-right:4px;vertical-align:top}',
             '.vmo-stk-row img.vmo-last{margin-right:0}',
-            '.vmo-lanes{text-align:center;background:transparent;padding:0;margin-bottom:4px;white-space:nowrap}',
-            '.vmo-lanes img{display:inline-block;width:22px;height:28px;margin:0 1px}',
+            '.vmo-lanes-wrap{text-align:center;margin-bottom:5px}',
+            '.vmo-lanes{display:inline-block;text-align:center;background:rgba(12,18,28,0.50);border-radius:10px;padding:3px 7px;white-space:nowrap}',
+            '.vmo-lanes img{display:inline-block;width:22px;height:28px;margin:0 1px;vertical-align:middle}',
             '.vmo-urow{display:table;width:100%}',
             '.vmo-ucell{display:table-cell;vertical-align:middle}',
             '.vmo-unav img{width:34px;height:34px;vertical-align:middle}',
@@ -409,7 +411,7 @@
             '.vmp-half{display:inline-block;vertical-align:top;width:368px;margin-right:12px}',
             '.vmp-half-last{margin-right:0}',
             '.vmp-tgrid{margin-top:8px}',
-            '.vmp-tbtn{display:inline-block;width:364px;height:46px;line-height:42px;text-align:left;padding:0 14px;margin:0 10px 8px 0;background:#1b2c3a;color:#edf4f8;border:2px solid #456076;border-radius:9px;font:bold 16px Arial,sans-serif;box-sizing:border-box;cursor:pointer}',
+            '.vmp-tbtn{display:inline-block;width:364px;height:40px;line-height:36px;text-align:left;padding:0 14px;margin:0 10px 6px 0;background:#1b2c3a;color:#edf4f8;border:2px solid #456076;border-radius:9px;font:bold 16px Arial,sans-serif;box-sizing:border-box;cursor:pointer}',
             '.vmp-tbtn-r{margin-right:0}',
             '.vmp-on{border-color:#78cdc0!important;background:#1f4a42!important}',
             '.vmp-focus{outline:2px solid #e6f7ff}',
@@ -516,12 +518,23 @@
         bubbleEl.style.top = top + 'px';
     }
 
+    function renderLanesAbove(parent, st) {
+        if (!prefs.ln || !st.ln || !st.ln.length) { return; }
+        var wrap = el('div', 'vmo-lanes-wrap', null, parent);
+        var laneRow = el('div', 'vmo-lanes', null, wrap);
+        var i;
+        for (i = 0; i < st.ln.length; ++i) {
+            iconImg(laneIconName(st.ln[i]), '', laneRow);
+        }
+    }
+
     function buildBubbleContent(st, mode, showSpd) {
         var upcoming = collectUpcoming(st);
         var sticky = collectSticky(st);
         while (bubbleEl.firstChild) {
             bubbleEl.removeChild(bubbleEl.firstChild);
         }
+        renderLanesAbove(bubbleEl, st);
 
         var i;
         if (mode === 1) {
@@ -580,14 +593,8 @@
             return;
         }
 
-        // Mode 5: Ultra (lanes + maneuver + distance + speed limit + CAN speed + alerts)
+        // Mode 5: Ultra (maneuver + distance + speed limit combo + alerts; lanes rendered above)
         var card5 = el('div', 'vmo-card vmo-ucard', null, bubbleEl);
-        if (st.ln && st.ln.length) {
-            var laneRow = el('div', 'vmo-lanes', null, card5);
-            for (i = 0; i < st.ln.length; ++i) {
-                iconImg(laneIconName(st.ln[i]), '', laneRow);
-            }
-        }
         var urow = el('div', 'vmo-urow', null, card5);
         var uleft = el('div', 'vmo-ucell vmo-unav', null, urow);
         if (st.nav && st.ni) {
@@ -803,13 +810,14 @@
             st = PREVIEW_STATE;
         } else if (!panelOpen && effMode > 0 && !isCam && ready && liveState.c) {
             var hasLim = liveState.lim >= 5 && liveState.lim <= 200;
+            var hasLanes = !!prefs.ln && liveState.ln && liveState.ln.length > 0;
             if (effMode === 1) {
-                active = hasLim;
+                active = hasLim || hasLanes;
             } else {
-                active = hasLim ||
+                active = hasLim || hasLanes ||
                     liveState.st1 > 0 || liveState.st2 > 0 ||
                     collectUpcoming(liveState).length > 0 ||
-                    (effMode === 5 && (liveState.nav || (liveState.ln && liveState.ln.length)));
+                    (effMode === 5 && !!liveState.nav);
             }
         }
 
@@ -828,7 +836,7 @@
 
         ensureBubble();
         var key = [
-            effMode, prefs.sp, prefs.cam,
+            effMode, prefs.sp, prefs.ln, prefs.cam,
             st.lim, st.spd,
             st.st1, st.st2, st.nlim, st.nd,
             st.u1, st.u1d, st.u2, st.u2d,
@@ -1002,7 +1010,7 @@
         var msg = [
             'save',
             prefs.m, prefs.x, prefs.y, prefs.op,
-            prefs.sp, prefs.cam, prefs.la, prefs.tol, prefs.dbg, vmRev
+            prefs.sp, prefs.cam, prefs.la, prefs.tol, prefs.dbg, vmRev, prefs.ln
         ].join('/');
         try {
             ws.send(msg);
@@ -1165,6 +1173,9 @@
                 prefs.m = data.p.m;
                 prefs.op = OP_LEVELS.indexOf(data.p.op) >= 0 ? data.p.op : 100;
                 prefs.sp = data.p.sp ? 1 : 0;
+                if (typeof data.p.ln === 'number') {
+                    prefs.ln = data.p.ln ? 1 : 0;
+                }
                 prefs.cam = data.p.cam ? 1 : 0;
                 prefs.la = data.p.la ? 1 : 0;
                 prefs.tol = data.p.tol || 0;
@@ -1293,6 +1304,7 @@
         var tgrid = el('div', 'vmp-tgrid', null, tabVmEl);
         var toggles = [
             {key: 'sp', label: 'Hi\u1ec7n t\u1ed1c \u0111\u1ed9 CAN'},
+            {key: 'ln', label: 'Ch\u1ec9 d\u1eabn l\u00e0n \u0111\u01b0\u1eddng'},
             {key: 'cam', label: 'C\u1ea3nh b\u00e1o Camera'},
             {key: 'la', label: 'Live Activity iOS'},
             {key: 'dbg', label: 'Ghi Debug Log'}

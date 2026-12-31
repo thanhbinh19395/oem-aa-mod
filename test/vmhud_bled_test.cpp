@@ -2199,6 +2199,7 @@ void testOsdWsServerTpmsAndLegacyPrefs() {
     vmhud_ble::OsdPrefs lp;
     assert(vmhud_ble::loadOsdPrefs(prefsPath, lp));
     assert(lp.mode == 2 && lp.x == 90 && lp.y == 128 && lp.opacity == 85 && lp.rev == 4);
+    assert(lp.showLanes == 1);
     assert(lp.tpmsMode == 1 && lp.tpmsUnit == 0 && lp.tpmsMinBar10 == 18 && lp.tpmsMaxBar10 == 32);
   }
 
@@ -2258,6 +2259,27 @@ void testOsdWsServerTpmsAndLegacyPrefs() {
   wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(tcmd), strlen(tcmd));
   wsPump(srv, cfd, rx, snap, 1, 5);
   assert(tpmsCmds.size() == 1 && tpmsCmds[0] == "scan/1");
+
+  // 4. 11-segment save toggles show_lanes=0 and persists; 10-segment legacy save preserves it
+  const char *saveLnOff = "save/2/90/128/85/1/0/0/2/0/7/0";
+  wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(saveLnOff), strlen(saveLnOff));
+  wsPump(srv, cfd, rx, snap, 1, 5);
+  assert(srv.prefs().showLanes == 0);
+  vmhud_ble::OsdPrefs lnReloaded;
+  assert(vmhud_ble::loadOsdPrefs(prefsPath, lnReloaded));
+  assert(lnReloaded.showLanes == 0);
+  bool sawLnZero = false;
+  while (wsPopServerFrame(rx, op, payload)) {
+    if (payload.find("\"p\":{") != std::string::npos && payload.find("\"ln\":0") != std::string::npos) {
+      sawLnZero = true;
+    }
+  }
+  assert(sawLnZero);
+
+  const char *saveLegacy10 = "save/2/90/128/85/1/0/0/2/0/8";
+  wsSendMaskedFrame(cfd, 0x1u, reinterpret_cast<const uint8_t *>(saveLegacy10), strlen(saveLegacy10));
+  wsPump(srv, cfd, rx, snap, 1, 5);
+  assert(srv.prefs().showLanes == 0);
 
   close(cfd);
   srv.stop();
