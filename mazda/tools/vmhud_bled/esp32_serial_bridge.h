@@ -241,9 +241,11 @@ class Esp32SerialBridge {
   void handleReadable(uint64_t nowMs) {
     if (fd_ < 0) return;
     char buf[512];
+    bool gotAny = false;
     for (;;) {
       ssize_t n = read(fd_, buf, sizeof(buf));
       if (n > 0) {
+        gotAny = true;
         for (ssize_t i = 0; i < n; ++i) {
           char c = buf[i];
           if (c == '\r') continue;
@@ -268,7 +270,7 @@ class Esp32SerialBridge {
           }
         }
       } else if (n == 0) {
-        closeSerial();
+        if (!gotAny) closeSerial();
         return;
       } else {
         if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) return;
@@ -534,7 +536,7 @@ class Esp32SerialBridge {
       cfsetispeed(&tio, B115200);
       cfsetospeed(&tio, B115200);
       tio.c_cflag |= (CLOCAL | CREAD);
-      tio.c_cc[VMIN] = 0;
+      tio.c_cc[VMIN] = 1;
       tio.c_cc[VTIME] = 0;
       (void)tcsetattr(fd, TCSANOW, &tio);
     }
