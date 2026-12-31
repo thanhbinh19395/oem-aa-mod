@@ -364,6 +364,7 @@
             '.vmo-combo{position:relative;display:inline-block;vertical-align:middle}',
             '.vmo-combo-lim{position:absolute;left:0;top:0;z-index:1}',
             '.vmo-combo-spd{position:absolute;right:0;bottom:0;z-index:2}',
+            '.vmo-dframe{position:absolute;top:-6px;left:-6px;right:-6px;bottom:-6px;border:2px dashed rgba(120,205,192,0.95);background:rgba(16,24,36,0.36);border-radius:12px;pointer-events:none;z-index:-1}',
             '#vmhud-over{position:absolute;top:0;left:0;right:0;bottom:0;z-index:99987;pointer-events:none;box-sizing:border-box;border:3px solid rgba(255,64,64,0.92);display:none;-o-animation:vmoFlash 1s ease-in-out infinite;animation:vmoFlash 1s ease-in-out infinite}',
             '.vmo-eg{position:absolute;pointer-events:none}',
             '.vmo-eg-t{top:0;left:0;right:0;height:80px;background:-o-linear-gradient(top,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%);background:linear-gradient(to bottom,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%)}',
@@ -516,6 +517,42 @@
         drawnY = top;
         bubbleEl.style.left = left + 'px';
         bubbleEl.style.top = top + 'px';
+    }
+
+    function fullPreviewState(base) {
+        return {
+            c: 1,
+            lim: (base && base.lim >= 5 && base.lim <= 200) ? base.lim : PREVIEW_STATE.lim,
+            spd: (base && base.spd >= 0) ? base.spd : PREVIEW_STATE.spd,
+            ov: 0,
+            st1: PREVIEW_STATE.st1,
+            st2: PREVIEW_STATE.st2,
+            nlim: PREVIEW_STATE.nlim,
+            nd: PREVIEW_STATE.nd,
+            u1: prefs.cam ? 0x22 : 0x12,
+            u1d: PREVIEW_STATE.u1d,
+            u2: 0,
+            u2d: 0,
+            nav: PREVIEW_STATE.nav,
+            ni: PREVIEW_STATE.ni,
+            ndi: PREVIEW_STATE.ndi,
+            ln: PREVIEW_STATE.ln
+        };
+    }
+
+    function setDragFrame(node, on) {
+        if (!node) { return; }
+        var kids = node.childNodes;
+        var i;
+        for (i = kids.length - 1; i >= 0; --i) {
+            if (kids[i].className === 'vmo-dframe') {
+                node.removeChild(kids[i]);
+            }
+        }
+        if (on) {
+            var frame = el('div', 'vmo-dframe', null, null);
+            node.insertBefore(frame, node.firstChild || null);
+        }
     }
 
     function renderLanesAbove(parent, st) {
@@ -731,7 +768,10 @@
             else if (tpmsPrefs.tm === 2 && tpmsHasAbnormal(tpmsState)) { active = true; }
         }
         if (!active || isCam) {
-            if (tpmsEl) { tpmsEl.style.display = 'none'; }
+            if (tpmsEl) {
+                setDragFrame(tpmsEl, false);
+                tpmsEl.style.display = 'none';
+            }
             if (drag && drag.kind === 'tpms') { drag = null; trackDrag(false); }
             return;
         }
@@ -807,7 +847,7 @@
 
         if (previewMode) {
             active = (activeTab === 0 || prefs.m > 0);
-            st = PREVIEW_STATE;
+            st = fullPreviewState(null);
         } else if (!panelOpen && effMode > 0 && !isCam && ready && liveState.c) {
             var hasLim = liveState.lim >= 5 && liveState.lim <= 200;
             var hasLanes = !!prefs.ln && liveState.ln && liveState.ln.length > 0;
@@ -822,8 +862,15 @@
         }
 
         if (!active || isCam) {
-            if (bubbleEl) { bubbleEl.style.display = 'none'; }
-            if (drag && drag.kind === 'vm') { drag = null; trackDrag(false); }
+            if (bubbleEl) {
+                setDragFrame(bubbleEl, false);
+                bubbleEl.style.display = 'none';
+            }
+            if (drag && drag.kind === 'vm') {
+                bubbleKey = '';
+                drag = null;
+                trackDrag(false);
+            }
             updateOverFlash(isCam);
             updateTpmsBubble();
             return;
@@ -895,6 +942,20 @@
         var curX = (kind === 'tpms') ? tpmsDrawnX : drawnX;
         var curY = (kind === 'tpms') ? tpmsDrawnY : drawnY;
         if (!pt || !node) { return; }
+        if (kind === 'vm') {
+            var effMode = (previewMode && prefs.m === 0) ? 1 : prefs.m;
+            buildBubbleContent(fullPreviewState(previewMode ? null : liveState), effMode, !!prefs.sp);
+            bubbleKey = '';
+            setDragFrame(bubbleEl, true);
+        } else {
+            setDragFrame(tpmsEl, true);
+        }
+        var maxX = maxPos(node.offsetWidth, 'innerWidth', 800);
+        var maxY = maxPos(node.offsetHeight, 'innerHeight', 480);
+        curX = clamp(curX, maxX);
+        curY = clamp(curY, maxY);
+        if (kind === 'tpms') { placeTpmsBubble(curX, curY); }
+        else { placeBubble(curX, curY); }
         drag = {
             kind: kind,
             dx: pt.clientX - curX,
@@ -903,8 +964,8 @@
             top: curY,
             sx: pt.clientX,
             sy: pt.clientY,
-            maxX: maxPos(node.offsetWidth, 'innerWidth', 800),
-            maxY: maxPos(node.offsetHeight, 'innerHeight', 480),
+            maxX: maxX,
+            maxY: maxY,
             id: e.touches ? pt.identifier : null,
             moved: false,
             nextPaint: 0
@@ -961,6 +1022,12 @@
         }
         drag = null;
         trackDrag(false);
+        if (kind === 'tpms') {
+            setDragFrame(tpmsEl, false);
+        } else {
+            setDragFrame(bubbleEl, false);
+            bubbleKey = '';
+        }
         if (moved) {
             if (kind === 'tpms') { saveTpmsPrefs(); }
             else { savePrefs(); }
