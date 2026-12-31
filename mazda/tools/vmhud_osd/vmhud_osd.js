@@ -346,14 +346,14 @@
         cssEl = el('style', '', null, document.head || document.getElementsByTagName('head')[0]);
         cssEl.textContent = [
             '#vmhud-osd{position:absolute;top:0;left:0;z-index:99989;pointer-events:auto;cursor:move;-webkit-user-select:none;user-select:none;touch-action:none;font-family:Arial,sans-serif}',
-            '.vmo-wrap{display:table;border-collapse:collapse}',
+            '.vmo-wrap{display:table;border-collapse:collapse;margin:0 auto}',
             '.vmo-tr{display:table-row}',
             '.vmo-cell{display:table-cell;vertical-align:top}',
             '.vmo-mid{vertical-align:middle}',
             '.vmo-ctr{text-align:center}',
             '.vmo-pt6{padding-top:6px}',
             '.vmo-pl8{padding-left:8px}',
-            '.vmo-pill{display:inline-block;padding:0;background:transparent;border:none;white-space:nowrap}',
+            '.vmo-pill{display:block;text-align:center;padding:0;background:transparent;border:none;white-space:nowrap}',
             '.vmo-card{display:inline-block;background:transparent;border:none;padding:0;color:#fff}',
             '.vmo-vcard{padding:0;text-align:center}',
             '.vmo-ucard{padding:0;width:188px;box-sizing:border-box}',
@@ -373,8 +373,6 @@
             '.vmo-eg-r{top:0;bottom:0;right:0;width:80px;background:-o-linear-gradient(right,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%);background:linear-gradient(to left,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%)}',
             '@-o-keyframes vmoFlash{0%{opacity:1}50%{opacity:0.12}100%{opacity:1}}',
             '@keyframes vmoFlash{0%{opacity:1}50%{opacity:0.12}100%{opacity:1}}',
-            '.vmo-hsep{height:0;background:none;margin:5px 0}',
-            '.vmo-vsep{display:inline-block;width:6px;height:1px;background:none;vertical-align:middle;margin:0}',
             '.vmo-alert{display:inline-block;vertical-align:top;text-align:center;width:44px;margin:0 2px}',
             '.vmo-alert img{display:block;width:36px;height:36px;margin:0 auto}',
             '.vmo-alert .vmo-ring{width:36px;height:36px;margin:0 auto}',
@@ -393,13 +391,10 @@
             '.vmo-ucell{display:table-cell;vertical-align:middle}',
             '.vmo-unav img{width:34px;height:34px;vertical-align:middle}',
             '.vmo-unav span{font-size:18px;font-weight:bold;color:#fff;vertical-align:middle;margin-left:4px;text-shadow:0 1px 2px #000,0 0 4px #000,0 0 2px #000}',
-            '.vmo-ml6{margin-left:6px}',
-            '.vmo-mr6{margin-right:6px}',
             '.vmo-mt6{margin-top:6px}',
             '.vmo-blk{display:block;margin:0 auto}',
             '#vmhud-done{position:absolute;left:320px;bottom:14px;width:160px;height:40px;box-sizing:border-box;z-index:99990;background:#1e6e5c;color:#fff;border:2px solid #86e0c9;border-radius:10px;font:bold 18px/36px Arial,sans-serif;text-align:center;cursor:pointer;display:none}',
             '#vmhud-panel{position:absolute;top:64px;left:0;width:800px;height:416px;z-index:99988;box-sizing:border-box;padding:14px 24px;background:#13202b;color:#edf4f8;font:16px Arial,sans-serif;pointer-events:auto;display:none}',
-            '#vmhud-panel h2{margin:0 0 12px;font:bold 24px Arial,sans-serif;color:#fff;display:inline-block}',
             '.vmp-hdr{position:relative;margin-bottom:8px}',
             '.vmp-hdr-btns{position:absolute;right:0;top:0}',
             '.vmp-btn{box-sizing:border-box;background:#243849;color:#edf4f8;border:2px solid #456076;border-radius:8px;font:bold 15px Arial,sans-serif;padding:6px 12px;margin-left:6px;cursor:pointer}',
@@ -450,7 +445,7 @@
         ].join('\n');
     }
 
-    function makeLimitRing(parent, limit, isOver, size, extraCls) {
+    function makeLimitRing(parent, limit, size, extraCls) {
         var wrap = el('span', 'vmo-ring' + (extraCls ? (' ' + extraCls) : ''), null, parent);
         wrap.style.width = size + 'px';
         wrap.style.height = size + 'px';
@@ -464,13 +459,13 @@
 
     function makeSpeedLimitCombo(parent, limit, spd, showSpd, size, extraCls) {
         if (!showSpd) {
-            return makeLimitRing(parent, limit, false, size, extraCls);
+            return makeLimitRing(parent, limit, size, extraCls);
         }
         var bSize = Math.round(size * 0.60);
         var wrap = el('span', 'vmo-combo' + (extraCls ? (' ' + extraCls) : ''), null, parent);
         wrap.style.width = (size + Math.round(bSize * 0.42)) + 'px';
         wrap.style.height = (size + Math.round(bSize * 0.34)) + 'px';
-        makeLimitRing(wrap, limit, false, size, 'vmo-combo-lim');
+        makeLimitRing(wrap, limit, size, 'vmo-combo-lim');
         var sp = el('span', 'vmo-ring vmo-ring-spd vmo-combo-spd', null, wrap);
         sp.style.width = bSize + 'px';
         sp.style.height = bSize + 'px';
@@ -484,7 +479,7 @@
     function renderAlertSlot(parent, item) {
         var box = el('span', 'vmo-alert', null, parent);
         if (item.kind === 'lim') {
-            makeLimitRing(box, item.val, false, 36, '');
+            makeLimitRing(box, item.val, 36, '');
         } else {
             iconImg('s' + hex2(item.val), '', box);
         }
@@ -927,6 +922,16 @@
         document[fn]('touchend', dragEnd, true);
         document[fn]('touchcancel', dragEnd, true);
         document[fn]('mouseup', dragEnd, true);
+    }
+
+    function cancelDrag() {
+        if (!drag) { return; }
+        var k = drag.kind;
+        drag = null;
+        trackDrag(false);
+        setDragFrame(bubbleEl, false);
+        setDragFrame(tpmsEl, false);
+        if (k === 'vm') { bubbleKey = ''; }
     }
 
     function dragStartFor(e, kind) {
@@ -1655,6 +1660,7 @@
     }
 
     function stopPreview() {
+        cancelDrag();
         previewMode = false;
         if (doneBarEl) { doneBarEl.style.display = 'none'; }
         if (panelOpen && panelEl) { panelEl.style.display = 'block'; }
@@ -1731,6 +1737,7 @@
     }
 
     function openPanel() {
+        cancelDrag();
         buildPanel();
         panelOpen = true;
         previewMode = false;
@@ -1751,6 +1758,7 @@
 
     function closePanel() {
         if (!panelOpen) { return; }
+        cancelDrag();
         panelOpen = false;
         previewMode = false;
         swapMode = false;
