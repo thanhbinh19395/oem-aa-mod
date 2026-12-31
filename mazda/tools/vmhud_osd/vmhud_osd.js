@@ -125,6 +125,9 @@
     var tpmsDrawnY = -9999;
     var tpmsDrawnOp = -1;
 
+    var overEl = null;
+    var overShown = false;
+
     var panelEl = null;
     var doneBarEl = null;
     var statusEl = null;
@@ -351,9 +354,16 @@
             '.vmo-ring{position:relative;display:inline-block;vertical-align:middle;text-align:center}',
             '.vmo-ring img{display:block;width:100%;height:100%}',
             '.vmo-ring span{position:absolute;left:0;right:0;top:0;bottom:0;font-weight:bold;color:#111;text-align:center}',
-            '.vmo-ring-over span{color:#fff}',
             '.vmo-spd-lbl{position:absolute;left:0;right:0;text-align:center;color:#d6e4f2;font-weight:bold}',
             '.vmo-ring-spd span{color:#fff}',
+            '#vmhud-over{position:absolute;top:0;left:0;right:0;bottom:0;z-index:99987;pointer-events:none;box-sizing:border-box;border:3px solid rgba(255,64,64,0.92);display:none;-o-animation:vmoFlash 1s ease-in-out infinite;animation:vmoFlash 1s ease-in-out infinite}',
+            '.vmo-eg{position:absolute;pointer-events:none}',
+            '.vmo-eg-t{top:0;left:0;right:0;height:80px;background:-o-linear-gradient(top,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%);background:linear-gradient(to bottom,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%)}',
+            '.vmo-eg-b{bottom:0;left:0;right:0;height:80px;background:-o-linear-gradient(bottom,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%);background:linear-gradient(to top,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%)}',
+            '.vmo-eg-l{top:0;bottom:0;left:0;width:80px;background:-o-linear-gradient(left,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%);background:linear-gradient(to right,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%)}',
+            '.vmo-eg-r{top:0;bottom:0;right:0;width:80px;background:-o-linear-gradient(right,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%);background:linear-gradient(to left,rgba(235,20,20,0.92) 0%,rgba(220,20,20,0.48) 45%,rgba(220,20,20,0) 100%)}',
+            '@-o-keyframes vmoFlash{0%{opacity:1}50%{opacity:0.12}100%{opacity:1}}',
+            '@keyframes vmoFlash{0%{opacity:1}50%{opacity:0.12}100%{opacity:1}}',
             '.vmo-hsep{height:1px;background:rgba(255,255,255,0.28);margin:5px 0}',
             '.vmo-vsep{display:inline-block;width:1px;height:36px;background:rgba(255,255,255,0.28);vertical-align:middle;margin:0 8px}',
             '.vmo-alert{display:inline-block;vertical-align:top;text-align:center;width:44px;margin:0 2px}',
@@ -429,10 +439,10 @@
     }
 
     function makeLimitRing(parent, limit, isOver, size, extraCls) {
-        var wrap = el('span', 'vmo-ring' + (isOver ? ' vmo-ring-over' : '') + (extraCls ? (' ' + extraCls) : ''), null, parent);
+        var wrap = el('span', 'vmo-ring' + (extraCls ? (' ' + extraCls) : ''), null, parent);
         wrap.style.width = size + 'px';
         wrap.style.height = size + 'px';
-        iconImg(isOver ? 'ring_over' : 'ring_lim', '', wrap);
+        iconImg('ring_lim', '', wrap);
         var txt = el('span', '', limit > 0 ? String(limit) : '--', wrap);
         var fs = limit >= 100 ? Math.round(size * 0.34) : Math.round(size * 0.42);
         txt.style.fontSize = fs + 'px';
@@ -745,6 +755,32 @@
         );
     }
 
+    function ensureOverFlash() {
+        if (overEl) { return; }
+        ensureCss();
+        overEl = el('div', '', null, document.body);
+        overEl.id = 'vmhud-over';
+        el('div', 'vmo-eg vmo-eg-t', null, overEl);
+        el('div', 'vmo-eg vmo-eg-b', null, overEl);
+        el('div', 'vmo-eg vmo-eg-l', null, overEl);
+        el('div', 'vmo-eg vmo-eg-r', null, overEl);
+        overEl.style.display = 'none';
+    }
+
+    function updateOverFlash(isCam) {
+        var show = !panelOpen && !previewMode && !isCam && prefs.m > 0 &&
+                   ready && !!liveState.c && !!liveState.ov &&
+                   liveState.lim >= 5 && liveState.lim <= 200;
+        if (show === overShown) { return; }
+        overShown = show;
+        if (show) {
+            ensureOverFlash();
+            overEl.style.display = 'block';
+        } else if (overEl) {
+            overEl.style.display = 'none';
+        }
+    }
+
     function ensureBubble() {
         if (bubbleEl) { return; }
         ensureCss();
@@ -783,10 +819,12 @@
         if (!active || isCam) {
             if (bubbleEl) { bubbleEl.style.display = 'none'; }
             if (drag && drag.kind === 'vm') { drag = null; trackDrag(false); }
+            updateOverFlash(isCam);
             updateTpmsBubble();
             return;
         }
         if (drag && drag.kind === 'vm') {
+            updateOverFlash(isCam);
             updateTpmsBubble();
             return;
         }
@@ -794,7 +832,7 @@
         ensureBubble();
         var key = [
             effMode, prefs.sp, prefs.cam,
-            st.lim, st.spd, st.ov,
+            st.lim, st.spd,
             st.st1, st.st2, st.nlim, st.nd,
             st.u1, st.u1d, st.u2, st.u2d,
             st.nav, st.ni, st.ndi,
@@ -816,6 +854,7 @@
             clamp(prefs.x, maxPos(bubbleEl.offsetWidth, 'innerWidth', 800)),
             clamp(prefs.y, maxPos(bubbleEl.offsetHeight, 'innerHeight', 480))
         );
+        updateOverFlash(isCam);
         updateTpmsBubble();
     }
 
@@ -1046,6 +1085,7 @@
             closeWsQuiet();
             ready = false;
             liveState.c = 0;
+            liveState.ov = 0;
             updatePanel();
             updateBubble();
             scheduleReconnect();
@@ -1055,6 +1095,7 @@
             ws = null;
             ready = false;
             liveState.c = 0;
+            liveState.ov = 0;
             updatePanel();
             updateBubble();
             scheduleReconnect();
